@@ -6868,6 +6868,12 @@ namespace bgfx { namespace gl
 					{
 						bx::write(&writer, "#extension GL_EXT_texture_array : enable\n", &err);
 						bx::write(&writer, "#define texture2DArrayLodEXT texture2DArrayLod\n", &err);
+						// glsl-optimizer writes textureGrad on an array sampler as
+						// texture2DArrayGradARB, which no driver defines: no
+						// extension has array forms of the gradient lookups. A
+						// texture array forces #version 130 above, where textureGrad
+						// is core, so the name maps to it.
+						bx::write(&writer, "#define texture2DArrayGradARB textureGrad\n", &err);
 						bx::write(&writer, "#define textureArray texture\n", &err);
 					}
 
@@ -6990,6 +6996,10 @@ namespace bgfx { namespace gl
 						  "#define texture2DGrad   textureGrad\n"
 						  "#define texture3DGrad   textureGrad\n"
 						  "#define textureCubeGrad textureGrad\n"
+						// glsl-optimizer's name for textureGrad on an array
+						// sampler, which no driver defines; textureGrad is core
+						// in GLSL 1.30 and up, and so in this 1.40 and ES 3
+						  "#define texture2DArrayGradARB textureGrad\n"
 						// shaderc's essl output keeps glsl-optimizer's
 						// GLES2 *LodEXT names; they are core in ES 3.
 						  "#define textureLodEXT        textureLod\n"
