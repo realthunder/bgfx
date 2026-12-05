@@ -7184,7 +7184,10 @@ namespace bgfx { namespace gl
 
 				GL_CHECK(glDeleteShader(m_id) );
 				m_id = 0;
-				BGFX_FATAL(false, bgfx::Fatal::InvalidShader, "Failed to compile shader. %d: %s", compiled, log);
+				// The shader's hash in the message: the application's callback
+				// can tell a shader of its own from one of the stock pack it
+				// ships, and survive the first (FreeCAD: user shaders).
+				BGFX_FATAL(false, bgfx::Fatal::InvalidShader, "Failed to compile shader 0x%08x. %d: %s", m_hash, compiled, log);
 			}
 			else if (BX_ENABLED(BGFX_CONFIG_DEBUG)
 				 &&  s_extension[Extension::ANGLE_translated_shader_source].m_supported
