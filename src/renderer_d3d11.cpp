@@ -2201,10 +2201,12 @@ namespace bgfx { namespace d3d11
 				if (FAILED(shared.m_ready->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &ready) )
 				||  FAILED(shared.m_released->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &released) ) )
 				{
+#if !BX_PLATFORM_LINUX
 					if (NULL != ready)
 					{
 						CloseHandle(ready);
 					}
+#endif // !BX_PLATFORM_LINUX
 					ready    = NULL;
 					released = NULL;
 				}
