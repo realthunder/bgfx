@@ -1229,6 +1229,9 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 				m_gpuTimer.shutdown();
 				m_cmd.kick(false, true);
 
+				// the buffers the pending reads were to fill may be gone
+				finishReadbacks(false);
+
 				pool->release();
 			}
 
@@ -1415,7 +1418,26 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 			BX_UNUSED(bce);
 			endEncoding();
 
-			m_cmd.kick(false, true);
+			// A managed texture's CPU copy changes only by synchronizeTexture,
+			// so it can be read once the command buffer above has completed,
+			// whatever the GPU draws into the texture after it: the copy is
+			// submitted now and read by finishReadbacks() (RendererContextI).
+			// Waiting here, as this did, made every frame that reads back --
+			// the desktop readback composite -- wait for the GPU to finish the
+			// frame it had just been handed. Anything else (shared storage,
+			// read live) still waits here.
+			const bool deferred = true
+				&& BX_ENABLED(BX_PLATFORM_OSX)
+				&& MTL::StorageModeManaged == texture.m_ptr->storageMode()
+				;
+
+			MTL::CommandBuffer* submitted = deferred ? m_cmd.m_activeCommandBuffer : NULL;
+			if (NULL != submitted)
+			{
+				submitted->retain();
+			}
+
+			m_cmd.kick(false, !deferred);
 			m_commandBuffer = NULL;
 
 			BX_ASSERT(_mip<texture.m_numMips,"Invalid mip: %d num mips:",_mip,texture.m_numMips);
@@ -1434,7 +1456,62 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 
 			MTL::Region region(0, 0, 0, srcWidth, srcHeight, 1);
 
-			texture.m_ptr->getBytes(_data, bytesPerRow, 0, region, _mip, _layer);
+			if (NULL == submitted)
+			{
+				texture.m_ptr->getBytes(_data, bytesPerRow, 0, region, _mip, _layer);
+				return;
+			}
+
+			// the texture held too: it may be resized or destroyed before the
+			// read lands, and what is read is what it held at the copy
+			texture.m_ptr->retain();
+
+			PendingReadback pending;
+			pending.m_commandBuffer = submitted;
+			pending.m_texture       = texture.m_ptr;
+			pending.m_data          = _data;
+			pending.m_bytesPerRow   = bytesPerRow;
+			pending.m_width         = srcWidth;
+			pending.m_height        = srcHeight;
+			pending.m_layer         = _layer;
+			pending.m_mip           = _mip;
+			m_pendingReadbacks.push_back(pending);
+		}
+
+		/// Lands every readback still in flight: waits for the command
+		/// buffer its synchronizeTexture was committed in -- normally long
+		/// done, a whole frame of the application's CPU work later -- and
+		/// reads the texture's CPU copy. Without \a _land the reads are
+		/// dropped instead: at shutdown the buffers they were to fill may
+		/// already be gone.
+		void finishReadbacks(bool _land) override
+		{
+			if (m_pendingReadbacks.empty() )
+			{
+				return;
+			}
+
+			BGFX_PROFILER_SCOPE("finishReadbacks", kColorResource);
+
+			NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+
+			for (const PendingReadback& pending : m_pendingReadbacks)
+			{
+				if (_land)
+				{
+					pending.m_commandBuffer->waitUntilCompleted();
+
+					MTL::Region region(0, 0, 0, pending.m_width, pending.m_height, 1);
+					pending.m_texture->getBytes(pending.m_data, pending.m_bytesPerRow, 0, region, pending.m_mip, pending.m_layer);
+				}
+
+				pending.m_texture->release();
+				pending.m_commandBuffer->release();
+			}
+
+			m_pendingReadbacks.clear();
+
+			pool->release();
 		}
 
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) override
@@ -3271,6 +3348,21 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 		OcclusionQueryMTL m_occlusionQuery;
 		TimerQueryMtl     m_gpuTimer;
 		CommandQueueMtl   m_cmd;
+
+		/// A readTexture() copy committed and not yet read (finishReadbacks).
+		struct PendingReadback
+		{
+			MTL::CommandBuffer* m_commandBuffer;
+			MTL::Texture*       m_texture;
+			void*               m_data;
+			uint32_t            m_bytesPerRow;
+			uint32_t            m_width;
+			uint32_t            m_height;
+			uint16_t            m_layer;
+			uint8_t             m_mip;
+		};
+
+		stl::vector<PendingReadback> m_pendingReadbacks;
 
 		bool m_hasPixelFormatDepth32Float_Stencil8;
 		bool m_hasStoreActionStoreAndMultisampleResolve;
