@@ -2940,6 +2940,13 @@ namespace bgfx
 				}
 
 				{
+					// The previous frame's readbacks, due by the frame this
+					// one returns (Context::readTexture).
+					BGFX_PROFILER_SCOPE("bgfx/Finish readbacks", kColorResource);
+					m_renderCtx->finishReadbacks(true);
+				}
+
+				{
 					BGFX_PROFILER_SCOPE("bgfx/Screenshot", kColorResource);
 					for (uint8_t ii = 0, num = m_render->m_numScreenShots; ii < num; ++ii)
 					{
@@ -3761,7 +3768,16 @@ namespace bgfx
 					uint8_t mip;
 					_cmdbuf.read(mip);
 
+					uint8_t wait;
+					_cmdbuf.read(wait);
+
 					m_renderCtx->readTexture(handle, data, layer, mip);
+
+					if (0 != wait
+					||  readbackAlwaysWaits() )
+					{
+						m_renderCtx->finishReadbacks(true);
+					}
 				}
 				break;
 
@@ -5869,6 +5885,25 @@ namespace bgfx
 		BX_ASSERT(NULL != _data, "_data can't be NULL");
 		BGFX_CHECK_CAPS(BGFX_CAPS_TEXTURE_READ_BACK, "Texture read-back is not supported!");
 		return s_ctx->readTexture(_handle, _data, _layer, _mip);
+	}
+
+	uint32_t readTextureWait(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip)
+	{
+		BX_ASSERT(NULL != _data, "_data can't be NULL");
+		BGFX_CHECK_CAPS(BGFX_CAPS_TEXTURE_READ_BACK, "Texture read-back is not supported!");
+		return s_ctx->readTexture(_handle, _data, _layer, _mip, true);
+	}
+
+	bool readbackAlwaysWaits()
+	{
+		static const bool waits = []
+		{
+			// FC_BGFX_READBACK_WAIT=1: every read waits, as all of them did
+			// before the deferred form, to measure against it.
+			const char* env = ::getenv("FC_BGFX_READBACK_WAIT");
+			return NULL != env && '\0' != env[0] && '0' != env[0];
+		}();
+		return waits;
 	}
 
 	FrameBufferHandle createFrameBuffer(uint16_t _width, uint16_t _height, TextureFormat::Enum _format, uint64_t _textureFlags)

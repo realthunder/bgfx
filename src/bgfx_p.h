@@ -4162,6 +4162,10 @@ namespace bgfx
 		uint8_t* m_data;
 	};
 
+	/// FC_BGFX_READBACK_WAIT: every readTexture() waits at the boundary
+	/// that executes it (RendererContextI::finishReadbacks).
+	bool readbackAlwaysWaits();
+
 	struct BX_NO_VTABLE RendererContextI
 	{
 		virtual ~RendererContextI() = 0;
@@ -4187,7 +4191,19 @@ namespace bgfx
 		virtual void destroyProgram(ProgramHandle _handle) = 0;
 		virtual void* createTexture(TextureHandle _handle, const Memory* _mem, uint64_t _flags, uint8_t _skip, uint64_t _external) = 0;
 		virtual void updateTexture(TextureHandle _handle, uint8_t _side, uint8_t _mip, const Rect& _rect, uint16_t _z, uint16_t _depth, uint16_t _pitch, const Memory* _mem) = 0;
+		/// Deferred readback: a backend may only record and submit the copy
+		/// here and leave `_data` unwritten until finishReadbacks(). One
+		/// that writes it here, before returning, needs nothing more.
 		virtual void readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip) = 0;
+		/// Writes the data of every readTexture() still pending, waiting
+		/// for the GPU where it has to, and drops them without writing
+		/// when \a _land is false. The frame after the one that read
+		/// calls it right after its submit(), which is what makes the data
+		/// arrive by the frame readTexture() returns; a read asked to
+		/// wait (readTextureWait) calls it at once. The copy has had a
+		/// whole frame of the application's CPU work by then, so the wait
+		/// is normally none.
+		virtual void finishReadbacks(bool _land) { BX_UNUSED(_land); }
 		virtual void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) = 0;
 		virtual void overrideInternal(TextureHandle _handle, uintptr_t _ptr, uint16_t _layerIndex) = 0;
 		virtual uintptr_t getInternal(TextureHandle _handle) = 0;
@@ -5751,7 +5767,7 @@ namespace bgfx
 			textureDecRef(_handle);
 		}
 
-		BGFX_API_FUNC(uint32_t readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip) )
+		BGFX_API_FUNC(uint32_t readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip, bool _wait = false) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
@@ -5769,7 +5785,13 @@ namespace bgfx
 			cmdbuf.write(_data);
 			cmdbuf.write(_layer);
 			cmdbuf.write(_mip);
-			return m_submit->m_frameNum + 2;
+			const uint8_t wait = _wait ? 1 : 0;
+			cmdbuf.write(wait);
+			// The copy executes at the frame boundary after this frame. A
+			// read that waits has its data when that boundary returns; one
+			// that does not, when the boundary after it returns
+			// (RendererContextI::finishReadbacks).
+			return m_submit->m_frameNum + (_wait ? 1 : 2);
 		}
 
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers)

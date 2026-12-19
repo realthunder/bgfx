@@ -3347,6 +3347,27 @@ namespace bgfx
 		, uint8_t _mip = 0
 		);
 
+	/// Read back texture content, the data in place one frame sooner.
+	///
+	/// readTexture() lets a backend submit the copy and write `_data` at
+	/// the frame boundary after the one that executes it, once the GPU has
+	/// had a frame to finish it -- so that a caller that reads back every
+	/// frame does not make each frame wait for the GPU. This one waits for
+	/// the copy at the boundary that executes it instead: for a caller
+	/// that needs these pixels now and would otherwise only spin a frame.
+	///
+	/// @returns Frame number when the result will be available, one before
+	///   the one readTexture() would return. See: `bgfx::frame`.
+	///
+	/// @attention Same requirements as readTexture(). No C99 binding.
+	///
+	uint32_t readTextureWait(
+		  TextureHandle _handle
+		, void* _data
+		, uint16_t _layer = 0
+		, uint8_t _mip = 0
+		);
+
 	/// Set texture debug name.
 	///
 	/// @param[in] _handle Texture handle.

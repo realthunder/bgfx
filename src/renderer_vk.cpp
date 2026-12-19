@@ -2400,6 +2400,8 @@ VK_IMPORT_DEVICE
 		{
 			VK_CHECK(vkDeviceWaitIdle(m_device) );
 
+			finishReadbacks(false);
+
 			if (m_timerQuerySupport)
 			{
 				m_gpuTimer.shutdown();
@@ -2634,12 +2636,58 @@ VK_IMPORT_DEVICE
 				, _mip
 				);
 
-			kick(true);
+			// The copy is submitted now and landed by finishReadbacks()
+			// (RendererContextI): waiting here, as this did, made every
+			// frame that reads back -- the desktop readback composite --
+			// wait for the GPU to finish the frame it had just been
+			// handed, so no frame ever overlapped the next.
+			kick();
 
-			texture.m_readback.readback(stagingMemory.mem, stagingMemory.offset, _data, _mip);
+			PendingReadback pending;
+			pending.m_buffer   = stagingBuffer;
+			pending.m_memory   = stagingMemory;
+			pending.m_readback = texture.m_readback;
+			pending.m_data     = _data;
+			pending.m_mip      = _mip;
+			pending.m_fence    = m_cmd.m_completedFence;
+			m_pendingReadbacks.push_back(pending);
+		}
 
-			vkDestroy(stagingBuffer);
-			recycleMemory(stagingMemory);
+		/// Lands every readback still in flight. The fence is the one its
+		/// copy was submitted with; one that has been reset and reused
+		/// since stands for a later submission on the same queue, which
+		/// completes after the copy, so waiting on it is still enough.
+		/// Without \a _land the copies are dropped instead: at shutdown the
+		/// buffers they were to fill may already be gone.
+		void finishReadbacks(bool _land) override
+		{
+			if (m_pendingReadbacks.empty() )
+			{
+				return;
+			}
+
+			BGFX_PROFILER_SCOPE("finishReadbacks", kColorResource);
+
+			for (const PendingReadback& pending : m_pendingReadbacks)
+			{
+				if (!_land)
+				{
+					VkBuffer buffer = pending.m_buffer;
+					vkDestroy(buffer);
+					recycleMemory(pending.m_memory);
+					continue;
+				}
+
+				VK_CHECK(vkWaitForFences(m_device, 1, &pending.m_fence, VK_TRUE, UINT64_MAX) );
+
+				pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
+
+				VkBuffer buffer = pending.m_buffer;
+				vkDestroy(buffer);
+				recycleMemory(pending.m_memory);
+			}
+
+			m_pendingReadbacks.clear();
 		}
 
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) override
@@ -4956,6 +5004,19 @@ VK_IMPORT_DEVICE
 		StagingScratchBufferVK m_scratchStagingBuffer[BGFX_CONFIG_MAX_FRAME_LATENCY];
 
 		uint32_t        m_maxFrameLatency;
+
+		/// A readTexture() copy submitted and not yet landed (finishReadbacks).
+		struct PendingReadback
+		{
+			VkBuffer                  m_buffer;
+			DeviceMemoryAllocationVK  m_memory;
+			ReadbackVK                m_readback;
+			void*                     m_data;
+			uint8_t                   m_mip;
+			VkFence                   m_fence;
+		};
+
+		stl::vector<PendingReadback> m_pendingReadbacks;
 		CommandQueueVK  m_cmd;
 		VkCommandBuffer m_commandBuffer;
 
