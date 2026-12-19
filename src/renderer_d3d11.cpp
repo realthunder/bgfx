@@ -1764,6 +1764,13 @@ namespace bgfx { namespace d3d11
 
 		void shutdown()
 		{
+			finishReadbacks(false);
+			for (ID3D11Texture2D* staging : m_readbackStaging)
+			{
+				DX_RELEASE_I(staging);
+			}
+			m_readbackStaging.clear();
+
 			preReset();
 
 			if (NULL != m_ags)
@@ -1934,6 +1941,24 @@ namespace bgfx { namespace d3d11
 			m_textures[_handle.idx].update(_side, _mip, _rect, _z, _depth, _pitch, _mem);
 		}
 
+		/// Copies a mapped subresource of \a _width x \a _height texels of
+		/// \a _format into \a _data, rows packed as readTexture() gives them.
+		static void copyMapped(const D3D11_MAPPED_SUBRESOURCE& _mapped, void* _data, uint32_t _width, uint32_t _height, uint8_t _format)
+		{
+			const bimg::ImageBlockInfo& blockInfo = bimg::getBlockInfo(bimg::TextureFormat::Enum(_format) );
+			const uint32_t blockWidth  = bx::max<uint32_t>(1, blockInfo.blockWidth);
+			const uint32_t blockHeight = bx::max<uint32_t>(1, blockInfo.blockHeight);
+			const uint8_t* src      = (const uint8_t*)_mapped.pData;
+			const uint32_t srcPitch = _mapped.RowPitch;
+			uint8_t* dst      = (uint8_t*)_data;
+			uint32_t dstPitch = ( (_width + blockWidth - 1)/blockWidth)*blockInfo.blockSize;
+			uint32_t numRows  = (_height + blockHeight - 1)/blockHeight;
+
+			uint32_t pitch = bx::min(srcPitch, dstPitch);
+
+			bx::memCopy(dst, dstPitch, src, srcPitch, pitch, numRows);
+		}
+
 		void readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip) override
 		{
 			const TextureD3D11& texture = m_textures[_handle.idx];
@@ -1943,26 +1968,131 @@ namespace bgfx { namespace d3d11
 				return;
 			}
 			const uint32_t subresource = _mip + _layer*texture.m_numMips;
+			const uint32_t srcWidth    = bx::max(1, texture.m_width >>_mip);
+			const uint32_t srcHeight   = bx::max(1, texture.m_height>>_mip);
+
+			// Deferred (RendererContextI::finishReadbacks): the subresource is
+			// copied into a staging texture of the read's own, and mapped
+			// once the next frame has been submitted. Mapping the readback
+			// texture here, right after the copy into it, made every frame
+			// that reads back -- the desktop readback composite -- wait for
+			// the GPU to finish the frame it had just been handed. The copy
+			// is the read's own because the readback texture may be copied
+			// into again before the read lands. A 3D texture keeps the
+			// blocking form.
+			if (TextureD3D11::Texture3D != texture.m_type)
+			{
+				D3D11_TEXTURE2D_DESC desc;
+				texture.m_texture2d->GetDesc(&desc);
+				desc.Width              = srcWidth;
+				desc.Height             = srcHeight;
+				desc.MipLevels          = 1;
+				desc.ArraySize          = 1;
+				desc.SampleDesc.Count   = 1;
+				desc.SampleDesc.Quality = 0;
+				desc.Usage              = D3D11_USAGE_STAGING;
+				desc.BindFlags          = 0;
+				desc.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
+				desc.MiscFlags          = 0;
+
+				ID3D11Texture2D* staging = takeReadbackStaging(desc);
+				if (NULL != staging)
+				{
+					m_deviceCtx->CopySubresourceRegion(staging, 0, 0, 0, 0, texture.m_ptr, subresource, NULL);
+
+					PendingReadback pending;
+					pending.m_staging = staging;
+					pending.m_data    = _data;
+					pending.m_width   = srcWidth;
+					pending.m_height  = srcHeight;
+					pending.m_format  = texture.m_textureFormat;
+					m_pendingReadbacks.push_back(pending);
+					return;
+				}
+			}
+
 			D3D11_MAPPED_SUBRESOURCE mapped;
 			DX_CHECK(m_deviceCtx->Map(texture.m_ptr, subresource, D3D11_MAP_READ, 0, &mapped) );
-
-			uint32_t srcWidth  = bx::max(1, texture.m_width >>_mip);
-			uint32_t srcHeight = bx::max(1, texture.m_height>>_mip);
-			uint8_t* src       = (uint8_t*)mapped.pData;
-			uint32_t srcPitch  = mapped.RowPitch;
-
-			const bimg::ImageBlockInfo& blockInfo = bimg::getBlockInfo(bimg::TextureFormat::Enum(texture.m_textureFormat) );
-			const uint32_t blockWidth  = bx::max<uint32_t>(1, blockInfo.blockWidth);
-			const uint32_t blockHeight = bx::max<uint32_t>(1, blockInfo.blockHeight);
-			uint8_t* dst      = (uint8_t*)_data;
-			uint32_t dstPitch = ( (srcWidth + blockWidth - 1)/blockWidth)*blockInfo.blockSize;
-			uint32_t numRows  = (srcHeight + blockHeight - 1)/blockHeight;
-
-			uint32_t pitch = bx::min(srcPitch, dstPitch);
-
-			bx::memCopy(dst, dstPitch, src, srcPitch, pitch, numRows);
-
+			copyMapped(mapped, _data, srcWidth, srcHeight, texture.m_textureFormat);
 			m_deviceCtx->Unmap(texture.m_ptr, subresource);
+		}
+
+		/// A staging texture as \a _desc asks, from those a landed read gave
+		/// back, or a new one.
+		ID3D11Texture2D* takeReadbackStaging(const D3D11_TEXTURE2D_DESC& _desc)
+		{
+			for (uint32_t ii = 0, num = uint32_t(m_readbackStaging.size() ); ii < num; ++ii)
+			{
+				ID3D11Texture2D* staging = m_readbackStaging[ii];
+				D3D11_TEXTURE2D_DESC desc;
+				staging->GetDesc(&desc);
+				if (desc.Width  == _desc.Width
+				&&  desc.Height == _desc.Height
+				&&  desc.Format == _desc.Format)
+				{
+					m_readbackStaging[ii] = m_readbackStaging[num-1];
+					m_readbackStaging.pop_back();
+					return staging;
+				}
+			}
+
+			ID3D11Texture2D* staging = NULL;
+			if (FAILED(m_device->CreateTexture2D(&_desc, NULL, &staging) ) )
+			{
+				return NULL;
+			}
+			return staging;
+		}
+
+		/// A landed read's staging texture back for the next read, a few kept.
+		void giveReadbackStaging(ID3D11Texture2D* _staging)
+		{
+			if (m_readbackStaging.size() < 4)
+			{
+				m_readbackStaging.push_back(_staging);
+				return;
+			}
+			DX_RELEASE_I(_staging);
+		}
+
+		/// Lands every read still pending: maps its staging texture, which
+		/// waits for the copy into it -- it has had a whole frame of the
+		/// application's CPU work by now, so normally there is nothing to
+		/// wait for -- and writes the data.
+		/// Without \a _land they are dropped instead: at shutdown the
+		/// buffers they were to fill may already be gone.
+		void finishReadbacks(bool _land) override
+		{
+			if (m_pendingReadbacks.empty() )
+			{
+				return;
+			}
+
+			BGFX_PROFILER_SCOPE("finishReadbacks", kColorResource);
+
+			for (PendingReadback& pending : m_pendingReadbacks)
+			{
+				if (_land)
+				{
+					D3D11_MAPPED_SUBRESOURCE mapped;
+					if (SUCCEEDED(m_deviceCtx->Map(pending.m_staging, 0, D3D11_MAP_READ, 0, &mapped) ) )
+					{
+						copyMapped(mapped, pending.m_data, pending.m_width, pending.m_height, pending.m_format);
+						m_deviceCtx->Unmap(pending.m_staging, 0);
+					}
+				}
+
+				if (_land)
+				{
+					giveReadbackStaging(pending.m_staging);
+				}
+				else
+				{
+					DX_RELEASE_I(pending.m_staging);
+				}
+			}
+
+			m_pendingReadbacks.clear();
 		}
 
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) override
@@ -3768,6 +3898,19 @@ namespace bgfx { namespace d3d11
 
 		TimerQueryD3D11     m_gpuTimer;
 		OcclusionQueryD3D11 m_occlusionQuery;
+
+		/// A readTexture() copy made and not yet landed (finishReadbacks).
+		struct PendingReadback
+		{
+			ID3D11Texture2D* m_staging;
+			void*            m_data;
+			uint32_t         m_width;
+			uint32_t         m_height;
+			uint8_t          m_format;
+		};
+
+		stl::vector<PendingReadback>  m_pendingReadbacks;
+		stl::vector<ID3D11Texture2D*> m_readbackStaging;
 
 		uint32_t m_deviceInterfaceVersion;
 
