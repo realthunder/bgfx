@@ -10,6 +10,10 @@
 #	include "renderer_vk.h"
 #	include "video_vk.h"
 
+#if BX_PLATFORM_POSIX
+#	include <unistd.h> // close(), for exported descriptors
+#endif // BX_PLATFORM_POSIX
+
 #if BX_PLATFORM_OSX
 #	import <Cocoa/Cocoa.h>
 #	import <Foundation/Foundation.h>
@@ -384,6 +388,8 @@ VK_IMPORT_DEVICE
 			EXT_surface_maintenance1,
 			EXT_swapchain_maintenance1,
 			KHR_draw_indirect_count,
+			KHR_external_memory_fd,
+			KHR_external_semaphore_fd,
 			KHR_fragment_shading_rate,
 			KHR_get_physical_device_properties2,
 			KHR_get_surface_capabilities2,
@@ -432,6 +438,8 @@ VK_IMPORT_DEVICE
 		{ "VK_EXT_surface_maintenance1",            1, false, false, true,                                                          Layer::Count },
 		{ "VK_EXT_swapchain_maintenance1",          1, false, false, true,                                                          Layer::Count },
 		{ "VK_KHR_draw_indirect_count",             1, false, false, true,                                                          Layer::Count },
+		{ "VK_KHR_external_memory_fd",              1, false, false, true,                                                          Layer::Count },
+		{ "VK_KHR_external_semaphore_fd",           1, false, false, true,                                                          Layer::Count },
 		{ "VK_KHR_fragment_shading_rate",           1, false, false, true,                                                          Layer::Count },
 		{ "VK_KHR_get_physical_device_properties2", 1, false, false, true,                                                          Layer::Count },
 		{ "VK_KHR_get_surface_capabilities2",       1, false, false, true,                                                          Layer::Count },
@@ -2128,6 +2136,36 @@ VK_IMPORT_DEVICE
 				goto error;
 			}
 
+			// BGFX_TEXTURE_EXTERNAL_SHARED: exportable memory and
+			// semaphores (core in 1.1) as POSIX descriptors, and the
+			// device UUID an importer matches against its own. Here, past
+			// the device functions' import, which the rest of the caps
+			// above come before.
+			m_externalSharedSupported = true
+				&& m_instanceApiVersion           >= VK_API_VERSION_1_1
+				&& m_deviceProperties.apiVersion  >= VK_API_VERSION_1_1
+				&& s_extension[Extension::KHR_external_memory_fd   ].m_supported
+				&& s_extension[Extension::KHR_external_semaphore_fd].m_supported
+				&& NULL != vkGetMemoryFdKHR
+				&& NULL != vkGetSemaphoreFdKHR
+				&& NULL != vkGetPhysicalDeviceProperties2KHR
+				;
+
+			if (m_externalSharedSupported)
+			{
+				VkPhysicalDeviceIDProperties idProperties = {};
+				idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+
+				VkPhysicalDeviceProperties2KHR pdp2 = {};
+				pdp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+				pdp2.pNext = &idProperties;
+
+				vkGetPhysicalDeviceProperties2KHR(m_physicalDevice, &pdp2);
+				bx::memCopy(m_deviceUuid, idProperties.deviceUUID, VK_UUID_SIZE);
+
+				g_caps.supported |= BGFX_CAPS_TEXTURE_EXTERNAL_SHARED;
+			}
+
 			vkGetDeviceQueue(m_device, m_globalQueueFamily, 0, &m_globalQueue);
 			vkGetDeviceQueue(m_device, m_videoDecodeQueueFamily, 0, &m_videoDecodeQueue);
 
@@ -2727,6 +2765,71 @@ VK_IMPORT_DEVICE
 		uintptr_t getInternal(TextureHandle /*_handle*/) override
 		{
 			return 0;
+		}
+
+		bool getExternalTexture(TextureHandle _handle, ExternalTexture& _out) override
+		{
+			_out = {};
+
+			const TextureVK& texture = m_textures[_handle.idx];
+			if (!texture.isShared() )
+			{
+				return false;
+			}
+
+			int fds[3] = { -1, -1, -1 };
+
+			VkMemoryGetFdInfoKHR mgfi;
+			mgfi.sType      = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+			mgfi.pNext      = NULL;
+			mgfi.memory     = texture.m_textureDeviceMem.mem;
+			mgfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+			VkSemaphoreGetFdInfoKHR sgfi;
+			sgfi.sType      = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+			sgfi.pNext      = NULL;
+			sgfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+			bool ok = VK_SUCCESS == vkGetMemoryFdKHR(m_device, &mgfi, &fds[0]);
+
+			sgfi.semaphore = texture.m_sharedReady;
+			ok = ok && VK_SUCCESS == vkGetSemaphoreFdKHR(m_device, &sgfi, &fds[1]);
+
+			sgfi.semaphore = texture.m_sharedReleased;
+			ok = ok && VK_SUCCESS == vkGetSemaphoreFdKHR(m_device, &sgfi, &fds[2]);
+
+			if (!ok)
+			{
+				BX_TRACE("getExternalTexture: exporting texture %d failed.", _handle.idx);
+#if BX_PLATFORM_POSIX
+				for (int fd : fds)
+				{
+					if (0 <= fd)
+					{
+						::close(fd);
+					}
+				}
+#endif // BX_PLATFORM_POSIX
+				return false;
+			}
+
+			_out.type      = ExternalTexture::Handle::OpaqueFd;
+			_out.memory    = uint64_t(fds[0]);
+			_out.size      = texture.m_textureDeviceMem.size;
+			_out.ready     = uint64_t(fds[1]);
+			_out.released  = uint64_t(fds[2]);
+			_out.dedicated = true;
+			bx::memCopy(_out.deviceUuid, m_deviceUuid, VK_UUID_SIZE);
+			return true;
+		}
+
+		void releaseExternalTexture(TextureHandle _handle) override
+		{
+			TextureVK& texture = m_textures[_handle.idx];
+			if (texture.isShared() )
+			{
+				texture.m_sharedReleasePending = true;
+			}
 		}
 
 		void destroyTexture(TextureHandle _handle) override
@@ -4848,6 +4951,48 @@ VK_IMPORT_DEVICE
 			return result;
 		}
 
+		/// A dedicated, exportable allocation for a BGFX_TEXTURE_EXTERNAL_SHARED
+		/// image. Never from or back to the LRU: another API holds it.
+		VkResult allocateSharedMemory(const VkMemoryRequirements* _requirements, VkImage _image, DeviceMemoryAllocationVK* _memory)
+		{
+			VkMemoryDedicatedAllocateInfo mdai;
+			mdai.sType  = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+			mdai.pNext  = NULL;
+			mdai.image  = _image;
+			mdai.buffer = VK_NULL_HANDLE;
+
+			VkExportMemoryAllocateInfo emai;
+			emai.sType       = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+			emai.pNext       = &mdai;
+			emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+			VkMemoryAllocateInfo ma;
+			ma.sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			ma.pNext          = &emai;
+			ma.allocationSize = _requirements->size;
+
+			VkResult result = VK_ERROR_UNKNOWN;
+			int32_t searchIndex = -1;
+			do
+			{
+				searchIndex++;
+				searchIndex = selectMemoryType(_requirements->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, searchIndex);
+
+				if (searchIndex >= 0)
+				{
+					ma.memoryTypeIndex = searchIndex;
+					_memory->memoryTypeIndex = searchIndex;
+					_memory->size   = bx::narrowCast<uint32_t>(ma.allocationSize);
+					_memory->offset = 0;
+					result = vkAllocateMemory(m_device, &ma, m_allocatorCb, &_memory->mem);
+				}
+			}
+			while (result != VK_SUCCESS
+			   &&  searchIndex >= 0);
+
+			return result;
+		}
+
 		VkResult createHostBuffer(uint32_t _size, VkMemoryPropertyFlags _flags, ::VkBuffer* _buffer, DeviceMemoryAllocationVK* _memory, bool _forcePrivateDeviceAllocation, const void* _data = NULL)
 		{
 			BGFX_PROFILER_SCOPE("RendererContextVK::createHostBuffer", kColorResource);
@@ -4984,6 +5129,8 @@ VK_IMPORT_DEVICE
 
 		VkPhysicalDeviceFragmentShadingRatePropertiesKHR m_deviceShadingRateImageProperties;
 		VkPhysicalDeviceProperties        m_deviceProperties;
+		bool    m_externalSharedSupported = false;
+		uint8_t m_deviceUuid[VK_UUID_SIZE] = {};
 		VkPhysicalDeviceMemoryProperties  m_memoryProperties;
 		VkPhysicalDeviceFeatures          m_deviceFeatures;
 
@@ -6668,6 +6815,24 @@ VK_DESTROY
 			: ici.mipLevels
 			;
 
+		// BGFX_TEXTURE_EXTERNAL_SHARED, where the device can export: a 2D
+		// single-sample image another API on this GPU opens through
+		// bgfx::getExternalTexture. Anything else stays an ordinary
+		// texture and getExternalTexture says no.
+		const bool shared = true
+			&& 0 == _external
+			&& 0 != (m_flags & BGFX_TEXTURE_EXTERNAL_SHARED)
+			&& s_renderVK->m_externalSharedSupported
+			&& VK_IMAGE_VIEW_TYPE_2D == m_type
+			&& 1 == m_sampler.Count
+			&& !needResolve
+			;
+
+		VkExternalMemoryImageCreateInfo emici;
+		emici.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+		emici.pNext       = NULL;
+		emici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
 		if (0 != _external)
 		{
 			static_assert(sizeof(m_textureImage) == sizeof(_external), "Size must match!");
@@ -6676,6 +6841,10 @@ VK_DESTROY
 			m_flags |= BGFX_SAMPLER_INTERNAL_SHARED;
 
 			s_renderVK->m_cmd.addExternal({ uint16_t(this - s_renderVK->m_textures) });
+		}
+		else if (shared
+			 &&  VK_SUCCESS == createSharedImage(ici, emici) )
+		{
 		}
 		else
 		{
@@ -6745,6 +6914,189 @@ VK_DESTROY
 		}
 
 		return result;
+	}
+
+	VkResult TextureVK::createSharedImage(VkImageCreateInfo _ici, VkExternalMemoryImageCreateInfo& _emici)
+	{
+		const VkAllocationCallbacks* allocatorCb = s_renderVK->m_allocatorCb;
+		const VkDevice device = s_renderVK->m_device;
+
+		_ici.pNext = &_emici;
+
+		VkResult result = vkCreateImage(device, &_ici, allocatorCb, &m_textureImage);
+		if (VK_SUCCESS != result)
+		{
+			BX_TRACE("Shared texture: vkCreateImage failed %d: %s; an ordinary texture instead.", result, getName(result) );
+			m_textureImage = VK_NULL_HANDLE;
+			return result;
+		}
+
+		VkMemoryRequirements imageMemReq;
+		vkGetImageMemoryRequirements(device, m_textureImage, &imageMemReq);
+
+		result = s_renderVK->allocateSharedMemory(&imageMemReq, m_textureImage, &m_textureDeviceMem);
+		if (VK_SUCCESS == result)
+		{
+			result = vkBindImageMemory(device, m_textureImage, m_textureDeviceMem.mem, 0);
+		}
+
+		VkExportSemaphoreCreateInfo esci;
+		esci.sType       = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+		esci.pNext       = NULL;
+		esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+		VkSemaphoreCreateInfo sci;
+		sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		sci.pNext = &esci;
+		sci.flags = 0;
+
+		if (VK_SUCCESS == result)
+		{
+			result = vkCreateSemaphore(device, &sci, allocatorCb, &m_sharedReady);
+		}
+
+		if (VK_SUCCESS == result)
+		{
+			result = vkCreateSemaphore(device, &sci, allocatorCb, &m_sharedReleased);
+		}
+
+		if (VK_SUCCESS != result)
+		{
+			BX_TRACE("Shared texture: export setup failed %d: %s; an ordinary texture instead.", result, getName(result) );
+
+			if (VK_NULL_HANDLE != m_sharedReady)
+			{
+				vkDestroySemaphore(device, m_sharedReady, allocatorCb);
+			}
+
+			if (VK_NULL_HANDLE != m_sharedReleased)
+			{
+				vkDestroySemaphore(device, m_sharedReleased, allocatorCb);
+			}
+
+			if (VK_NULL_HANDLE != m_textureDeviceMem.mem)
+			{
+				vkFreeMemory(device, m_textureDeviceMem.mem, allocatorCb);
+			}
+
+			vkDestroyImage(device, m_textureImage, allocatorCb);
+
+			m_sharedReady      = VK_NULL_HANDLE;
+			m_sharedReleased   = VK_NULL_HANDLE;
+			m_textureImage     = VK_NULL_HANDLE;
+			m_textureDeviceMem = {};
+			return result;
+		}
+
+		m_sharedWritten        = false;
+		m_sharedOutside        = false;
+		m_sharedReleasePending = false;
+
+		s_renderVK->m_cmd.addShared({ uint16_t(this - s_renderVK->m_textures) });
+
+		return VK_SUCCESS;
+	}
+
+	static bool isWriteLayout(VkImageLayout _layout)
+	{
+		return false
+			|| VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL            == _layout
+			|| VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL         == _layout
+			|| VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL == _layout
+			|| VK_IMAGE_LAYOUT_GENERAL                          == _layout
+			;
+	}
+
+	void TextureVK::sharedAcquire(VkCommandBuffer _commandBuffer, VkImageLayout _newImageLayout)
+	{
+		// The other API is done with it only once it has said so; the
+		// submission being recorded waits for that signal on the GPU.
+		if (m_sharedReleasePending)
+		{
+			s_renderVK->m_cmd.addWaitSemaphore(m_sharedReleased, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+			m_sharedReleasePending = false;
+		}
+		else
+		{
+			BX_TRACE("Shared texture %d used again before releaseExternalTexture.", int(this - s_renderVK->m_textures) );
+		}
+
+		if (_newImageLayout == VK_IMAGE_LAYOUT_UNDEFINED
+		||  _newImageLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
+		{
+			_newImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		}
+
+		VkImageMemoryBarrier imb;
+		imb.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		imb.pNext               = NULL;
+		imb.srcAccessMask       = 0;
+		imb.dstAccessMask       = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		imb.oldLayout           = VK_IMAGE_LAYOUT_GENERAL;
+		imb.newLayout           = _newImageLayout;
+		imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+		imb.dstQueueFamilyIndex = s_renderVK->m_cmd.m_queueFamily;
+		imb.image               = m_textureImage;
+		imb.subresourceRange.aspectMask     = m_aspectFlags;
+		imb.subresourceRange.baseMipLevel   = 0;
+		imb.subresourceRange.levelCount     = VK_REMAINING_MIP_LEVELS;
+		imb.subresourceRange.baseArrayLayer = 0;
+		imb.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+
+		vkCmdPipelineBarrier(
+			  _commandBuffer
+			, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+			, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+			, 0
+			, 0
+			, NULL
+			, 0
+			, NULL
+			, 1
+			, &imb
+			);
+
+		m_currentImageLayout = _newImageLayout;
+		m_sharedOutside      = false;
+		m_sharedWritten      = m_sharedWritten || isWriteLayout(_newImageLayout);
+	}
+
+	void TextureVK::sharedHandOver(VkCommandBuffer _commandBuffer)
+	{
+		VkImageMemoryBarrier imb;
+		imb.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		imb.pNext               = NULL;
+		imb.srcAccessMask       = VK_ACCESS_MEMORY_WRITE_BIT;
+		imb.dstAccessMask       = 0;
+		imb.oldLayout           = m_currentImageLayout;
+		imb.newLayout           = VK_IMAGE_LAYOUT_GENERAL;
+		imb.srcQueueFamilyIndex = s_renderVK->m_cmd.m_queueFamily;
+		imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+		imb.image               = m_textureImage;
+		imb.subresourceRange.aspectMask     = m_aspectFlags;
+		imb.subresourceRange.baseMipLevel   = 0;
+		imb.subresourceRange.levelCount     = VK_REMAINING_MIP_LEVELS;
+		imb.subresourceRange.baseArrayLayer = 0;
+		imb.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+
+		vkCmdPipelineBarrier(
+			  _commandBuffer
+			, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+			, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+			, 0
+			, 0
+			, NULL
+			, 0
+			, NULL
+			, 1
+			, &imb
+			);
+
+		m_currentImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		m_sharedOutside      = true;
+		m_sharedWritten      = false;
+
+		s_renderVK->m_cmd.addSignalSemaphore(m_sharedReady);
 	}
 
 	void* TextureVK::create(VkCommandBuffer _commandBuffer, const Memory* _mem, uint64_t _flags, uint8_t _skip, uint64_t _external)
@@ -7092,6 +7444,25 @@ VK_DESTROY
 		{
 			s_renderVK->m_cmd.removeExternal({ uint16_t(this - s_renderVK->m_textures) });
 		}
+		else if (isShared() )
+		{
+			// Freed, never recycled: the other API may still hold its own
+			// reference to this memory until it lets its import go.
+			s_renderVK->m_cmd.removeShared({ uint16_t(this - s_renderVK->m_textures) });
+			s_renderVK->release(m_textureImage);
+			VkDeviceMemory memory = m_textureDeviceMem.mem;
+			s_renderVK->release(memory);
+			VkSemaphore ready = m_sharedReady;
+			VkSemaphore released = m_sharedReleased;
+			s_renderVK->release(ready);
+			s_renderVK->release(released);
+			m_textureDeviceMem     = {};
+			m_sharedReady          = VK_NULL_HANDLE;
+			m_sharedReleased       = VK_NULL_HANDLE;
+			m_sharedWritten        = false;
+			m_sharedOutside        = false;
+			m_sharedReleasePending = false;
+		}
 		else
 		{
 			if (VK_NULL_HANDLE != m_textureImage)
@@ -7424,6 +7795,29 @@ VK_DESTROY
 		&&  VK_NULL_HANDLE == m_singleMsaaImage)
 		{
 			return;
+		}
+
+		if (!_singleMsaaImage
+		&&  isShared() )
+		{
+			// setImageMemoryBarrier makes these GENERAL on the GPU; say so
+			// here too, or the hand-over at kick() would name the image
+			// UNDEFINED and discard what was just written into it (a blit
+			// restores the destination's previous layout, which for a new
+			// texture is UNDEFINED).
+			if (_newImageLayout == VK_IMAGE_LAYOUT_UNDEFINED
+			||  _newImageLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
+			{
+				_newImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			}
+
+			if (m_sharedOutside)
+			{
+				sharedAcquire(_commandBuffer, _newImageLayout);
+				return;
+			}
+
+			m_sharedWritten = m_sharedWritten || isWriteLayout(_newImageLayout);
 		}
 
 		VkImageLayout& currentLayout = _singleMsaaImage
@@ -9155,6 +9549,15 @@ VK_DESTROY
 				s_renderVK->m_textures[th.idx].setState(m_activeCommandBuffer, VK_IMAGE_LAYOUT_GENERAL);
 			}
 
+			for (TextureHandle th : m_shared)
+			{
+				TextureVK& texture = s_renderVK->m_textures[th.idx];
+				if (texture.m_sharedWritten)
+				{
+					texture.sharedHandOver(m_activeCommandBuffer);
+				}
+			}
+
 			setMemoryBarrier(
 				  m_activeCommandBuffer
 				, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
@@ -9277,6 +9680,33 @@ VK_DESTROY
 	void CommandQueueVK::addExternal(TextureHandle _handle)
 	{
 		m_external.push_back(_handle);
+	}
+
+	void CommandQueueVK::addShared(TextureHandle _handle)
+	{
+		m_shared.push_back(_handle);
+	}
+
+	void CommandQueueVK::removeShared(TextureHandle _handle)
+	{
+		for (ExternalTextureArray::iterator it = m_shared.begin(), itEnd = m_shared.end(); it != itEnd; ++it)
+		{
+			if (it->idx == _handle.idx)
+			{
+				m_shared.erase(it);
+				return;
+			}
+		}
+
+		BX_ASSERT(false, "Removing shared texture failed!");
+	}
+
+	void CommandQueueVK::addSignalSemaphore(VkSemaphore _semaphore)
+	{
+		BX_ASSERT(m_numSignalSemaphores < BX_COUNTOF(m_signalSemaphores), "Too many signal semaphores.");
+
+		m_signalSemaphores[m_numSignalSemaphores] = _semaphore;
+		m_numSignalSemaphores++;
 	}
 
 	void CommandQueueVK::removeExternal(TextureHandle _handle)

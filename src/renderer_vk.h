@@ -244,6 +244,9 @@
 			VK_IMPORT_DEVICE_FUNC(true, vkUpdateVideoSessionParametersKHR);           \
 			/* VK_KHR_video_decode_queue */                                           \
 			VK_IMPORT_DEVICE_FUNC(true, vkCmdDecodeVideoKHR);                         \
+			/* VK_KHR_external_memory_fd, VK_KHR_external_semaphore_fd */             \
+			VK_IMPORT_DEVICE_FUNC(true, vkGetMemoryFdKHR);                            \
+			VK_IMPORT_DEVICE_FUNC(true, vkGetSemaphoreFdKHR);                         \
 
 #define VK_DESTROY                                \
 			VK_DESTROY_FUNC(Buffer);              \
@@ -711,6 +714,11 @@ VK_DESTROY_FUNC(DescriptorSet);
 			, m_singleMsaaDeviceMem()
 			, m_currentSingleMsaaImageLayout(VK_IMAGE_LAYOUT_UNDEFINED)
 			, m_videoDecoder(NULL)
+			, m_sharedReady(VK_NULL_HANDLE)
+			, m_sharedReleased(VK_NULL_HANDLE)
+			, m_sharedWritten(false)
+			, m_sharedOutside(false)
+			, m_sharedReleasePending(false)
 		{
 		}
 
@@ -759,8 +767,25 @@ VK_DESTROY_FUNC(DescriptorSet);
 		ReadbackVK m_readback;
 		VideoDecoderVK* m_videoDecoder;
 
+		// BGFX_TEXTURE_EXTERNAL_SHARED (bgfx::getExternalTexture): the
+		// memory is a dedicated, exportable allocation, and these two
+		// exportable semaphores order access with the other API. Null
+		// semaphores: not shared (not asked for, or the device cannot).
+		VkSemaphore m_sharedReady;     //!< Signalled by the submission that wrote it.
+		VkSemaphore m_sharedReleased;  //!< Signalled by the other API when it is done.
+		bool m_sharedWritten;          //!< Written in the submission being recorded.
+		bool m_sharedOutside;          //!< Handed to the other API (queue family external).
+		bool m_sharedReleasePending;   //!< releaseExternalTexture: wait on m_sharedReleased.
+
+		bool isShared() const { return VK_NULL_HANDLE != m_sharedReady; }
+		/// Takes the texture back from the other API before bgfx uses it.
+		void sharedAcquire(VkCommandBuffer _commandBuffer, VkImageLayout _newImageLayout);
+		/// Hands it to the other API at the end of a submission that wrote it.
+		void sharedHandOver(VkCommandBuffer _commandBuffer);
+
 	private:
 		VkResult createImages(VkCommandBuffer _commandBuffer, uint64_t _external = 0);
+		VkResult createSharedImage(VkImageCreateInfo _ici, VkExternalMemoryImageCreateInfo& _emici);
 		static VkImageAspectFlags getAspectMask(VkFormat _format);
 	};
 
@@ -924,6 +949,9 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 		void addExternal(TextureHandle _handle);
 		void removeExternal(TextureHandle _handle);
+		void addShared(TextureHandle _handle);
+		void removeShared(TextureHandle _handle);
+		void addSignalSemaphore(VkSemaphore _semaphore);
 
 		uint32_t m_queueFamily;
 		VkQueue  m_queue;
@@ -964,6 +992,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		stl::vector<DeviceMemoryAllocationVK> m_recycleAllocs[BGFX_CONFIG_MAX_FRAME_LATENCY];
 		typedef stl::vector<TextureHandle> ExternalTextureArray;
 		ExternalTextureArray m_external;
+		ExternalTextureArray m_shared; //!< BGFX_TEXTURE_EXTERNAL_SHARED textures.
 
 	private:
 		template<typename Ty>

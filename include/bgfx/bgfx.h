@@ -628,6 +628,36 @@ namespace bgfx
 		void* context;    //!< GL context, or D3D device.
 	};
 
+	/// Native handles of a texture created with `BGFX_TEXTURE_EXTERNAL_SHARED`,
+	/// for opening it in another graphics API on the same GPU, with the pair of
+	/// semaphores that order the two APIs' access to it. See
+	/// `getExternalTexture`.
+	///
+	/// @remark No C99 binding.
+	///
+	struct ExternalTexture
+	{
+		struct Handle
+		{
+			/// What the handles below are.
+			enum Enum
+			{
+				None,     //!< Nothing exported.
+				OpaqueFd, //!< POSIX file descriptors (Vulkan `*_OPAQUE_FD_BIT`).
+
+				Count
+			};
+		};
+
+		Handle::Enum type;     //!< What `memory`, `ready` and `released` are.
+		uint64_t memory;       //!< The texture's memory. A new handle per call, owned by the caller (an importer usually consumes it).
+		uint64_t size;         //!< Size of that memory in bytes.
+		uint64_t ready;        //!< Semaphore bgfx signals with the submission that last wrote the texture. Owned by the caller.
+		uint64_t released;     //!< Semaphore the caller signals when it has finished reading. Owned by the caller.
+		uint8_t  deviceUuid[16]; //!< The GPU's UUID (Vulkan `deviceUUID`): import only where the other API reports the same one.
+		bool     dedicated;    //!< The memory is a dedicated allocation of this one image.
+	};
+
 	/// Platform data.
 	///
 	/// @attention C99's equivalent binding is `bgfx_platform_data_t`.
@@ -4156,6 +4186,42 @@ namespace bgfx
 	/// @warning Must be called only on render thread.
 	///
 	uintptr_t getInternal(TextureHandle _handle);
+
+	/// Exports a texture created with `BGFX_TEXTURE_EXTERNAL_SHARED` for
+	/// another API on the same GPU (`BGFX_CAPS_TEXTURE_EXTERNAL_SHARED`).
+	///
+	/// The protocol, per texture:
+	///   - every submission that writes the texture signals `ready` once,
+	///     and leaves it to the other API (Vulkan: `VK_IMAGE_LAYOUT_GENERAL`,
+	///     queue family `VK_QUEUE_FAMILY_EXTERNAL`). The caller waits on
+	///     `ready` exactly once per write, before reading;
+	///   - once the caller has finished reading, it signals `released` and
+	///     calls `releaseExternalTexture`; bgfx waits on `released` before it
+	///     writes the texture again. A texture is written at most once per
+	///     frame.
+	///
+	/// @param[in] _handle Texture handle.
+	/// @param[out] _out Handles; each call exports new ones, which the caller owns.
+	///
+	/// @returns False when the texture is not shared, not created yet, or the
+	///   backend cannot export it (then `_out.type` is `ExternalTexture::Handle::None`).
+	///
+	/// @warning Must be called only on render thread.
+	///
+	/// @remark No C99 binding.
+	///
+	bool getExternalTexture(TextureHandle _handle, ExternalTexture& _out);
+
+	/// The caller has signalled the `released` semaphore of a shared texture
+	/// (`getExternalTexture`): the next write of the texture waits on it.
+	///
+	/// @param[in] _handle Texture handle.
+	///
+	/// @warning Must be called only on render thread.
+	///
+	/// @remark No C99 binding.
+	///
+	void releaseExternalTexture(TextureHandle _handle);
 
 	/// Override internal texture by creating new texture. Previously created
 	/// internal texture will released.
