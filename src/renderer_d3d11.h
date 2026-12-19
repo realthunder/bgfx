@@ -24,6 +24,7 @@ BX_PRAGMA_DIAGNOSTIC_IGNORED_MSVC(4005) // warning C4005: '' : macro redefinitio
 #define D3D11_NO_HELPERS
 #if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
 #   include <d3d11_3.h>
+#   include <d3d11_4.h> // ID3D11Device5, ID3D11DeviceContext4: shared fences
 #elif BX_PLATFORM_WINRT
 #   define __D3D10_1SHADER_H__ // BK - not used keep quiet!
 #   include <d3d11_3.h>
@@ -265,6 +266,19 @@ namespace bgfx { namespace d3d11
 
 	struct VideoDecoderD3D11;
 
+	/// A texture created with BGFX_TEXTURE_EXTERNAL_SHARED: the two fences
+	/// that order another API's access to it (getExternalTexture), used as
+	/// counters. Fences are NULL where the device has no ID3D11Device5.
+	struct SharedTextureD3D11
+	{
+		ID3D11Fence* m_ready    = NULL; //!< Signalled with m_writes as a write's submission ends.
+		ID3D11Fence* m_released = NULL; //!< Signalled by the importer with its count of releases.
+		uint64_t m_writes   = 0;        //!< Writes so far (the last value of m_ready).
+		uint64_t m_releases = 0;        //!< releaseExternalTexture calls so far.
+		uint64_t m_waited   = 0;        //!< The m_released value the last write waited for.
+		bool     m_written  = false;    //!< Written in this submission; signalled at its end.
+	};
+
 	struct TextureD3D11
 	{
 		enum Enum
@@ -280,6 +294,7 @@ namespace bgfx { namespace d3d11
 			, m_srv(NULL)
 			, m_uav(NULL)
 			, m_videoDecoder(NULL)
+			, m_shared(NULL)
 			, m_numMips(0)
 		{
 		}
@@ -311,6 +326,7 @@ namespace bgfx { namespace d3d11
 		ID3D11ShaderResourceView*  m_srv;
 		ID3D11UnorderedAccessView* m_uav;
 		VideoDecoderD3D11*         m_videoDecoder;
+		SharedTextureD3D11*        m_shared;
 		uint64_t m_flags;
 		uint32_t m_width;
 		uint32_t m_height;

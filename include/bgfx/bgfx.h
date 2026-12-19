@@ -644,6 +644,7 @@ namespace bgfx
 			{
 				None,     //!< Nothing exported.
 				OpaqueFd, //!< POSIX file descriptors (Vulkan `*_OPAQUE_FD_BIT`).
+				D3D11Kmt, //!< Direct3D 11: `memory` is the texture's KMT share handle (GL `GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT`; never closed), `ready` and `released` are NT handles of shared `ID3D11Fence`s (GL `GL_HANDLE_TYPE_D3D12_FENCE_EXT`), 0 where the device has none. The fences count: see `getExternalTexture`.
 
 				Count
 			};
@@ -651,10 +652,12 @@ namespace bgfx
 
 		Handle::Enum type;     //!< What `memory`, `ready` and `released` are.
 		uint64_t memory;       //!< The texture's memory. A new handle per call, owned by the caller (an importer usually consumes it).
-		uint64_t size;         //!< Size of that memory in bytes.
+		uint64_t size;         //!< Size of that memory in bytes; 0 where the backend cannot say (Direct3D 11, whose image handle carries its own).
 		uint64_t ready;        //!< Semaphore bgfx signals with the submission that last wrote the texture. Owned by the caller.
 		uint64_t released;     //!< Semaphore the caller signals when it has finished reading. Owned by the caller.
 		uint8_t  deviceUuid[16]; //!< The GPU's UUID (Vulkan `deviceUUID`): import only where the other API reports the same one.
+		uint8_t  deviceLuid[8];  //!< Direct3D 11: the adapter's LUID (GL `GL_DEVICE_LUID_EXT`); the same rule.
+		uint64_t native;       //!< Direct3D 11: the `ID3D11Texture2D*` itself, for an API that opens it by pointer (`WGL_NV_DX_interop2`). Not referenced for the caller.
 		bool     dedicated;    //!< The memory is a dedicated allocation of this one image.
 	};
 
@@ -4199,6 +4202,15 @@ namespace bgfx
 	///     calls `releaseExternalTexture`; bgfx waits on `released` before it
 	///     writes the texture again. A texture is written at most once per
 	///     frame.
+	///
+	/// Direct3D 11 (`D3D11Kmt`): the semaphores are fences used as counters.
+	/// bgfx signals `ready` with N when the submission that writes the
+	/// texture for the Nth time ends, and before its next write waits for
+	/// `released` to reach M, the number of `releaseExternalTexture` calls
+	/// so far: the caller signals M with its Mth release. Writes are blits.
+	/// An importer that opens `native` instead (`WGL_NV_DX_interop2`, whose
+	/// lock and unlock order the two APIs) uses neither fence and never calls
+	/// `releaseExternalTexture`.
 	///
 	/// @param[in] _handle Texture handle.
 	/// @param[out] _out Handles; each call exports new ones, which the caller owns.

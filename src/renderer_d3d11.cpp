@@ -457,6 +457,10 @@ namespace bgfx { namespace d3d11
 	static const GUID IID_ID3D11Device1             = { 0xa04bfb29, 0x08ef, 0x43d6, { 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86 } };
 	static const GUID IID_ID3D11Device2             = { 0x9d06dffa, 0xd1e5, 0x4d07, { 0x83, 0xa8, 0x1b, 0xb1, 0x23, 0xf2, 0xf8, 0x41 } };
 	extern const GUID IID_ID3D11Device3             = { 0xa05c8c37, 0xd2c6, 0x4732, { 0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6 } };
+	static const GUID IID_ID3D11Device5             = { 0x8ffde202, 0xa0e7, 0x45df, { 0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0 } };
+	static const GUID IID_ID3D11DeviceContext4      = { 0x917600da, 0xf58c, 0x4c33, { 0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24 } };
+	static const GUID IID_ID3D11Fence               = { 0xaffde9d1, 0x1df7, 0x4bb7, { 0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80 } };
+	static const GUID IID_IDXGIResource             = { 0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b } };
 	static const GUID IID_ID3D11InfoQueue           = { 0x6543dbb6, 0x1b48, 0x42f5, { 0xab, 0x82, 0xe9, 0x7e, 0xc7, 0x43, 0x26, 0xf6 } };
 	static const GUID IID_ID3D11Resource            = { 0xdc8e63f3, 0xd12b, 0x4952, { 0xb4, 0x7b, 0x5e, 0x45, 0x02, 0x6a, 0x86, 0x2d } };
 	static const GUID IID_ID3D11Texture2D           = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
@@ -1032,6 +1036,25 @@ namespace bgfx { namespace d3d11
 					}
 				}
 
+				// Shared fences (BGFX_TEXTURE_EXTERNAL_SHARED, getExternalTexture):
+				// Direct3D 11.4, Windows 10 1703. Both or neither; held
+				// without a reference, like the version query above.
+				m_device5    = NULL;
+				m_deviceCtx4 = NULL;
+				if (SUCCEEDED(m_device->QueryInterface(IID_ID3D11Device5, (void**)&m_device5) ) )
+				{
+					m_device5->Release(); // BK - ignore ref count.
+					if (SUCCEEDED(m_deviceCtx->QueryInterface(IID_ID3D11DeviceContext4, (void**)&m_deviceCtx4) ) )
+					{
+						m_deviceCtx4->Release();
+					}
+					else
+					{
+						m_device5    = NULL;
+						m_deviceCtx4 = NULL;
+					}
+				}
+
 				{ ///
 					IDXGIDevice* renderdoc;
 					HRESULT hr = m_device->QueryInterface(IID_IDXGIDeviceRenderDoc, (void**)&renderdoc);
@@ -1285,6 +1308,10 @@ namespace bgfx { namespace d3d11
 						? BGFX_CAPS_PRIMITIVE_ID
 						: 0)
 					| BGFX_CAPS_TEXTURE_EXTERNAL
+					// A shared texture is a D3D11_RESOURCE_MISC_SHARED one
+					// with its KMT handle and pointer exported; the fences
+					// come with it where the device has them.
+					| BGFX_CAPS_TEXTURE_EXTERNAL_SHARED
 					);
 
 				m_timerQuerySupport   = m_featureLevel >= D3D_FEATURE_LEVEL_10_0;
@@ -2136,6 +2163,133 @@ namespace bgfx { namespace d3d11
 			// Disabling ref. count check once texture is overridden.
 			setGraphicsDebuggerPresent(true);
 			return uintptr_t(m_textures[_handle.idx].m_ptr);
+		}
+
+		bool getExternalTexture(TextureHandle _handle, ExternalTexture& _out) override
+		{
+			_out = {};
+			TextureD3D11& texture = m_textures[_handle.idx];
+			if (NULL == texture.m_shared
+			||  NULL == texture.m_ptr)
+			{
+				return false;
+			}
+
+			// The KMT handle belongs to the resource: the same value every
+			// call, and nobody closes it.
+			IDXGIResource* resource = NULL;
+			HANDLE kmt = NULL;
+			if (FAILED(texture.m_ptr->QueryInterface(IID_IDXGIResource, (void**)&resource) ) )
+			{
+				return false;
+			}
+			const HRESULT hr = resource->GetSharedHandle(&kmt);
+			DX_RELEASE_I(resource);
+			if (FAILED(hr)
+			||  NULL == kmt)
+			{
+				return false;
+			}
+
+			// The fences' handles are new NT handles, the caller's to close.
+			HANDLE ready    = NULL;
+			HANDLE released = NULL;
+			SharedTextureD3D11& shared = *texture.m_shared;
+			if (NULL != shared.m_ready
+			&&  NULL != shared.m_released)
+			{
+				if (FAILED(shared.m_ready->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &ready) )
+				||  FAILED(shared.m_released->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &released) ) )
+				{
+					if (NULL != ready)
+					{
+						CloseHandle(ready);
+					}
+					ready    = NULL;
+					released = NULL;
+				}
+			}
+
+			_out.type      = ExternalTexture::Handle::D3D11Kmt;
+			_out.memory    = uint64_t(uintptr_t(kmt) );
+			// Direct3D 11 does not say how big the padded allocation is,
+			// and width x height x texel is too small for it: 0, which GL
+			// takes as the image's own size (GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT).
+			_out.size      = 0;
+			_out.ready     = uint64_t(uintptr_t(ready) );
+			_out.released  = uint64_t(uintptr_t(released) );
+			_out.native    = uint64_t(uintptr_t(texture.m_ptr) );
+			_out.dedicated = true;
+			bx::memCopy(_out.deviceLuid, &m_dxgi.m_adapterDesc.AdapterLuid, sizeof(_out.deviceLuid) );
+			return true;
+		}
+
+		void releaseExternalTexture(TextureHandle _handle) override
+		{
+			SharedTextureD3D11* shared = m_textures[_handle.idx].m_shared;
+			if (NULL != shared)
+			{
+				++shared->m_releases;
+			}
+		}
+
+		/// A blit is about to write texture `_idx`: if it is shared, wait
+		/// (on the GPU) for the importer's latest release, and note the
+		/// write for signalSharedWrites().
+		void beginSharedWrite(uint16_t _idx)
+		{
+			SharedTextureD3D11* shared = m_textures[_idx].m_shared;
+			if (NULL == shared)
+			{
+				return;
+			}
+
+			if (shared->m_releases > shared->m_waited
+			&&  NULL != shared->m_released
+			&&  NULL != m_deviceCtx4)
+			{
+				m_deviceCtx4->Wait(shared->m_released, shared->m_releases);
+			}
+			shared->m_waited = shared->m_releases;
+
+			if (!shared->m_written)
+			{
+				shared->m_written = true;
+				m_sharedWritten.push_back(_idx);
+			}
+		}
+
+		/// The submission ends: signal `ready` once for every shared texture
+		/// it wrote, and flush, so that the signal -- and for an importer
+		/// that locks the texture instead (WGL_NV_DX_interop2) the write
+		/// itself -- reaches the GPU now rather than at some later flush.
+		void signalSharedWrites()
+		{
+			if (m_sharedWritten.empty() )
+			{
+				return;
+			}
+
+			for (uint16_t idx : m_sharedWritten)
+			{
+				SharedTextureD3D11* shared = m_textures[idx].m_shared;
+				if (NULL == shared
+				||  !shared->m_written)
+				{
+					continue;
+				}
+
+				shared->m_written = false;
+				++shared->m_writes;
+				if (NULL != shared->m_ready
+				&&  NULL != m_deviceCtx4)
+				{
+					m_deviceCtx4->Signal(shared->m_ready, shared->m_writes);
+				}
+			}
+
+			m_sharedWritten.clear();
+			m_deviceCtx->Flush();
 		}
 
 		void destroyTexture(TextureHandle _handle) override
@@ -3912,6 +4066,13 @@ namespace bgfx { namespace d3d11
 		stl::vector<PendingReadback>  m_pendingReadbacks;
 		stl::vector<ID3D11Texture2D*> m_readbackStaging;
 
+		/// Direct3D 11.4, for shared textures' fences; NULL without it.
+		/// Not referenced (see init).
+		ID3D11Device5*        m_device5;
+		ID3D11DeviceContext4* m_deviceCtx4;
+		/// Shared textures written in this submission (beginSharedWrite).
+		stl::vector<uint16_t> m_sharedWritten;
+
 		uint32_t m_deviceInterfaceVersion;
 
 		ID3D11RenderTargetView* m_backBufferColor;
@@ -4991,11 +5152,41 @@ namespace bgfx { namespace d3d11
 			}
 		}
 
+		// BGFX_TEXTURE_EXTERNAL_SHARED: the fences that order another
+		// API's access (getExternalTexture). A 2D texture only, the shape
+		// an importer opens.
+		if (0 != (m_flags & BGFX_TEXTURE_EXTERNAL_SHARED)
+		&&  Texture2D == m_type
+		&&  NULL != m_ptr
+		&&  NULL == m_shared)
+		{
+			m_shared = BX_NEW(g_allocator, SharedTextureD3D11);
+			ID3D11Device5* device5 = s_renderD3D11->m_device5;
+			if (NULL != device5)
+			{
+				if (FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_ID3D11Fence, (void**)&m_shared->m_ready) )
+				||  FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_ID3D11Fence, (void**)&m_shared->m_released) ) )
+				{
+					DX_RELEASE_I(m_shared->m_ready);
+					DX_RELEASE_I(m_shared->m_released);
+					BX_TRACE("Shared texture: could not create its fences.");
+				}
+			}
+		}
+
 		return directAccessPtr;
 	}
 
 	void TextureD3D11::destroy()
 	{
+		if (NULL != m_shared)
+		{
+			DX_RELEASE_I(m_shared->m_ready);
+			DX_RELEASE_I(m_shared->m_released);
+			bx::deleteObject(g_allocator, m_shared);
+			m_shared = NULL;
+		}
+
 		videoDecoderDestroy(m_videoDecoder);
 		m_videoDecoder = NULL;
 
@@ -5909,6 +6100,8 @@ namespace bgfx { namespace d3d11
 
 			const TextureD3D11& src = m_textures[blit.m_src.idx];
 			const TextureD3D11& dst = m_textures[blit.m_dst.idx];
+
+			beginSharedWrite(blit.m_dst.idx);
 
 			if (TextureD3D11::Texture3D == src.m_type)
 			{
@@ -6908,6 +7101,8 @@ namespace bgfx { namespace d3d11
 		}
 
 		BGFX_D3D11_PROFILER_END();
+
+		signalSharedWrites();
 
 		int64_t timeEnd = bx::getHPCounter();
 		int64_t frameTime = timeEnd - timeBegin;
