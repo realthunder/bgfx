@@ -645,6 +645,7 @@ namespace bgfx
 				None,     //!< Nothing exported.
 				OpaqueFd, //!< POSIX file descriptors (Vulkan `*_OPAQUE_FD_BIT`).
 				D3D11Kmt, //!< Direct3D 11: `memory` is the texture's KMT share handle (GL `GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT`; never closed), `ready` and `released` are NT handles of shared `ID3D11Fence`s (GL `GL_HANDLE_TYPE_D3D12_FENCE_EXT`), 0 where the device has none. The fences count: see `getExternalTexture`.
+				IOSurface, //!< Metal on macOS: `memory` is the texture's `IOSurfaceRef`, `ready` and `released` are `id<MTLSharedEvent>`s; each a new reference, the caller's to `CFRelease`. The events count, as Direct3D 11's fences do: see `getExternalTexture`.
 
 				Count
 			};
@@ -656,8 +657,8 @@ namespace bgfx
 		uint64_t ready;        //!< Semaphore bgfx signals with the submission that last wrote the texture. Owned by the caller.
 		uint64_t released;     //!< Semaphore the caller signals when it has finished reading. Owned by the caller.
 		uint8_t  deviceUuid[16]; //!< The GPU's UUID (Vulkan `deviceUUID`): import only where the other API reports the same one.
-		uint8_t  deviceLuid[8];  //!< Direct3D 11: the adapter's LUID (GL `GL_DEVICE_LUID_EXT`); the same rule.
-		uint64_t native;       //!< Direct3D 11: the `ID3D11Texture2D*` itself, for an API that opens it by pointer (`WGL_NV_DX_interop2`). Not referenced for the caller.
+		uint8_t  deviceLuid[8];  //!< Direct3D 11: the adapter's LUID (GL `GL_DEVICE_LUID_EXT`); the same rule. Metal: the device's `registryID` (CGL's `kCGLRPRegistryIDLow`/`High` for an OpenGL renderer).
+		uint64_t native;       //!< Direct3D 11: the `ID3D11Texture2D*` itself, for an API that opens it by pointer (`WGL_NV_DX_interop2`); Metal: the `id<MTLTexture>`. Not referenced for the caller.
 		bool     dedicated;    //!< The memory is a dedicated allocation of this one image.
 	};
 
@@ -4211,6 +4212,12 @@ namespace bgfx
 	/// An importer that opens `native` instead (`WGL_NV_DX_interop2`, whose
 	/// lock and unlock order the two APIs) uses neither fence and never calls
 	/// `releaseExternalTexture`.
+	///
+	/// Metal (`IOSurface`): the semaphores are shared events used as counters,
+	/// in the same protocol as Direct3D 11's fences. OpenGL cannot wait on one,
+	/// so an OpenGL importer waits on the CPU (`signaledValue` reaching the
+	/// write count), and sets `released`'s `signaledValue` to M with its Mth
+	/// release once its own reads have finished (a GL fence). Writes are blits.
 	///
 	/// @param[in] _handle Texture handle.
 	/// @param[out] _out Handles; each call exports new ones, which the caller owns.

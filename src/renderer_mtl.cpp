@@ -19,6 +19,7 @@
 
 #if BX_PLATFORM_OSX
 #	include <IOKit/IOKitLib.h>
+#	include <IOSurface/IOSurfaceRef.h>
 #endif // BX_PLATFORM_OSX
 
 namespace bgfx { namespace mtl
@@ -968,6 +969,12 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 				| BGFX_CAPS_VERTEX_ID
 				);
 
+#if BX_PLATFORM_OSX
+			// BGFX_TEXTURE_EXTERNAL_SHARED: a 2D texture made in an
+			// IOSurface, with two shared events (getExternalTexture).
+			g_caps.supported |= BGFX_CAPS_TEXTURE_EXTERNAL_SHARED;
+#endif // BX_PLATFORM_OSX
+
 			g_caps.supported |= (m_device->supportsFamily(MTL::GPUFamilyApple7) || m_device->supportsFamily(MTL::GPUFamilyMac2) )
 				? BGFX_CAPS_PRIMITIVE_ID
 				: 0
@@ -1405,6 +1412,115 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 				? _swapChain->m_metalLayer->pixelFormat()
 				: MTL::PixelFormatInvalid
 				;
+		}
+
+		bool getExternalTexture(TextureHandle _handle, ExternalTexture& _out) override
+		{
+			_out = {};
+			const TextureMtl& texture = m_textures[_handle.idx];
+			const SharedTextureMtl* shared = texture.m_shared;
+			if (NULL == shared
+			||  NULL == shared->m_surface
+			||  NULL == texture.m_ptr)
+			{
+				return false;
+			}
+
+			// Every handle is a new reference, the caller's to release
+			// (CFRelease takes all three).
+			CFRetain(shared->m_surface);
+			_out.type   = ExternalTexture::Handle::IOSurface;
+			_out.memory = uint64_t(uintptr_t(shared->m_surface) );
+			_out.size   = uint64_t(IOSurfaceGetAllocSize(shared->m_surface) );
+			if (NULL != shared->m_ready
+			&&  NULL != shared->m_released)
+			{
+				_out.ready    = uint64_t(uintptr_t(shared->m_ready->retain() ) );
+				_out.released = uint64_t(uintptr_t(shared->m_released->retain() ) );
+			}
+			_out.native    = uint64_t(uintptr_t(texture.m_ptr) );
+			_out.dedicated = true;
+			const uint64_t registryId = m_device->registryID();
+			bx::memCopy(_out.deviceLuid, &registryId, sizeof(_out.deviceLuid) );
+			return true;
+		}
+
+		void releaseExternalTexture(TextureHandle _handle) override
+		{
+			SharedTextureMtl* shared = m_textures[_handle.idx].m_shared;
+			if (NULL != shared)
+			{
+				++shared->m_releases;
+			}
+		}
+
+		/// A blit is about to write texture `_idx`: if it is shared, wait
+		/// (on the GPU) for the importer's latest release, and note the
+		/// write for signalSharedWrites(). A command buffer waits between
+		/// encoders, so an open one is ended first.
+		void beginSharedWrite(uint16_t _idx)
+		{
+			SharedTextureMtl* shared = m_textures[_idx].m_shared;
+			if (NULL == shared)
+			{
+				return;
+			}
+
+			if (shared->m_releases > shared->m_waited
+			&&  NULL != shared->m_released)
+			{
+				endEncoding();
+				if (NULL == m_commandBuffer)
+				{
+					m_commandBuffer = m_cmd.alloc();
+				}
+
+				m_commandBuffer->encodeWait(shared->m_released, shared->m_releases);
+			}
+			shared->m_waited = shared->m_releases;
+
+			if (!shared->m_written)
+			{
+				shared->m_written = true;
+				m_sharedWritten.push_back(_idx);
+			}
+		}
+
+		/// The frame's command buffer ends: signal `ready` once for every
+		/// shared texture written in it, with that texture's write count.
+		/// The signal follows the writes on the queue, whichever command
+		/// buffer they were encoded into.
+		void signalSharedWrites()
+		{
+			if (m_sharedWritten.empty() )
+			{
+				return;
+			}
+
+			endEncoding();
+			if (NULL == m_commandBuffer)
+			{
+				m_commandBuffer = m_cmd.alloc();
+			}
+
+			for (uint16_t idx : m_sharedWritten)
+			{
+				SharedTextureMtl* shared = m_textures[idx].m_shared;
+				if (NULL == shared
+				||  !shared->m_written)
+				{
+					continue;
+				}
+
+				shared->m_written = false;
+				++shared->m_writes;
+				if (NULL != shared->m_ready)
+				{
+					m_commandBuffer->encodeSignalEvent(shared->m_ready, shared->m_writes);
+				}
+			}
+
+			m_sharedWritten.clear();
 		}
 
 		void readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip) override
@@ -3364,6 +3480,9 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 
 		stl::vector<PendingReadback> m_pendingReadbacks;
 
+		/// Shared textures written in this frame (beginSharedWrite).
+		stl::vector<uint16_t> m_sharedWritten;
+
 		bool m_hasPixelFormatDepth32Float_Stencil8;
 		bool m_hasStoreActionStoreAndMultisampleResolve;
 		bool m_hasCPUCacheModesAndStorageModes;
@@ -3913,7 +4032,27 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 			}
 			else
 			{
-				m_ptr = s_renderMtl->m_device->newTexture(desc);
+#if BX_PLATFORM_OSX
+				// BGFX_TEXTURE_EXTERNAL_SHARED: the texture is made in an
+				// IOSurface, the memory another API opens, with the two
+				// events that order the two (getExternalTexture). A plain
+				// 2D image only, the shape an importer takes.
+				if (0 != (_flags & BGFX_TEXTURE_EXTERNAL_SHARED)
+				&&  Texture2D == m_type
+				&&  1 == ti.numMips
+				&&  1 == ti.numLayers
+				&&  1 == sampleCount
+				&&  !compressed
+				&&  !bimg::isDepth(bimg::TextureFormat::Enum(m_textureFormat) ) )
+				{
+					createShared(desc, bpp);
+				}
+#endif // BX_PLATFORM_OSX
+
+				if (NULL == m_ptr)
+				{
+					m_ptr = s_renderMtl->m_device->newTexture(desc);
+				}
 			}
 
 			if (sampleCount > 1)
@@ -4048,6 +4187,70 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 		}
 	}
 
+#if BX_PLATFORM_OSX
+	void TextureMtl::createShared(MTL::TextureDescriptor* _desc, uint8_t _bitsPerPixel)
+	{
+		// The IOSurface's own pixel format, where one says what the bytes
+		// are; the importer is told the format separately in any case.
+		int32_t pixelFormat = 0;
+		switch (m_textureFormat)
+		{
+		case TextureFormat::RGBA8:   pixelFormat = 'RGBA'; break;
+		case TextureFormat::BGRA8:   pixelFormat = 'BGRA'; break;
+		case TextureFormat::RGBA16F: pixelFormat = 'RGhA'; break;
+		default: break;
+		}
+
+		CFMutableDictionaryRef props = CFDictionaryCreateMutable(
+			  kCFAllocatorDefault
+			, 0
+			, &kCFTypeDictionaryKeyCallBacks
+			, &kCFTypeDictionaryValueCallBacks
+			);
+		const auto set = [props](CFStringRef _key, int32_t _value)
+		{
+			CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &_value);
+			CFDictionarySetValue(props, _key, number);
+			CFRelease(number);
+		};
+		set(kIOSurfaceWidth,           int32_t(m_width) );
+		set(kIOSurfaceHeight,          int32_t(m_height) );
+		set(kIOSurfaceBytesPerElement, int32_t(_bitsPerPixel / 8) );
+		if (0 != pixelFormat)
+		{
+			set(kIOSurfacePixelFormat, pixelFormat);
+		}
+
+		IOSurfaceRef surface = IOSurfaceCreate(props);
+		CFRelease(props);
+		if (NULL == surface)
+		{
+			BX_TRACE("Shared texture: IOSurfaceCreate failed.");
+			return;
+		}
+
+		// An IOSurface's texture is shared or managed memory, never
+		// private: shared where the GPU and CPU share it.
+		MTL::Device* device = s_renderMtl->m_device;
+		_desc->setStorageMode(device->hasUnifiedMemory()
+			? MTL::StorageModeShared
+			: MTL::StorageModeManaged
+			);
+		m_ptr = device->newTexture(_desc, surface, 0);
+		if (NULL == m_ptr)
+		{
+			BX_TRACE("Shared texture: the device made no texture in the IOSurface.");
+			CFRelease(surface);
+			return;
+		}
+
+		m_shared = BX_NEW(g_allocator, SharedTextureMtl);
+		m_shared->m_surface  = surface;
+		m_shared->m_ready    = device->newSharedEvent();
+		m_shared->m_released = device->newSharedEvent();
+	}
+#endif // BX_PLATFORM_OSX
+
 	void TextureMtl::destroy()
 	{
 		videoDecoderDestroy(m_videoDecoder);
@@ -4056,6 +4259,28 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 		if (0 == (m_flags & BGFX_SAMPLER_INTERNAL_SHARED) )
 		{
 			MTL_RELEASE_W(m_ptr, 0);
+		}
+
+		if (NULL != m_shared)
+		{
+			// The importer may hold its own references to all three.
+			if (NULL != m_shared->m_ready)
+			{
+				m_shared->m_ready->release();
+			}
+
+			if (NULL != m_shared->m_released)
+			{
+				m_shared->m_released->release();
+			}
+
+			if (NULL != m_shared->m_surface)
+			{
+				CFRelease(m_shared->m_surface);
+			}
+
+			bx::deleteObject(g_allocator, m_shared);
+			m_shared = NULL;
 		}
 
 		MTL_RELEASE_W(m_ptrMsaa, 0);
@@ -5090,6 +5315,13 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 
 			const TextureMtl& src = m_textures[blit.m_src.idx];
 			const TextureMtl& dst = m_textures[blit.m_dst.idx];
+
+			if (NULL != dst.m_shared)
+			{
+				// May end the encoder to wait for the importer.
+				beginSharedWrite(blit.m_dst.idx);
+				m_blitCommandEncoder = getBlitCommandEncoder();
+			}
 
 #if BX_PLATFORM_OSX
 			const bool readBack = !!(dst.m_flags & BGFX_TEXTURE_READ_BACK);
@@ -6464,6 +6696,8 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 
 		m_uniformScratchBuffer.end();
 		m_bufferIndex = (m_bufferIndex + 1) % BGFX_CONFIG_MAX_FRAME_LATENCY;
+
+		signalSharedWrites();
 
 		if (NULL != m_commandBuffer)
 		{

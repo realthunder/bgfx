@@ -407,6 +407,31 @@ namespace bgfx { namespace mtl
 
 	struct VideoDecoderMtl;
 
+	/// BGFX_TEXTURE_EXTERNAL_SHARED on macOS: the IOSurface the texture
+	/// lives in, which another API opens (OpenGL's CGLTexImageIOSurface2D),
+	/// and two shared events that order the two (getExternalTexture).
+	struct SharedTextureMtl
+	{
+		SharedTextureMtl()
+			: m_surface(NULL)
+			, m_ready(NULL)
+			, m_released(NULL)
+			, m_writes(0)
+			, m_releases(0)
+			, m_waited(0)
+			, m_written(false)
+		{
+		}
+
+		IOSurfaceRef       m_surface;
+		MTL::SharedEvent*  m_ready;    //!< Signalled with N by the submission that wrote the texture for the Nth time.
+		MTL::SharedEvent*  m_released; //!< Set to M by the importer with its Mth release; a write waits for it.
+		uint64_t m_writes;   //!< Writes signalled so far.
+		uint64_t m_releases; //!< releaseExternalTexture() calls so far.
+		uint64_t m_waited;   //!< The release count the last write waited for.
+		bool     m_written;  //!< Written in the submission being built.
+	};
+
 	struct TextureMtl
 	{
 		enum Enum
@@ -422,6 +447,7 @@ namespace bgfx { namespace mtl
 			, m_ptrStencil(NULL)
 			, m_sampler(NULL)
 			, m_videoDecoder(NULL)
+			, m_shared(NULL)
 			, m_flags(0)
 			, m_width(0)
 			, m_height(0)
@@ -436,6 +462,11 @@ namespace bgfx { namespace mtl
 		}
 
 		void create(const Memory* _mem, uint64_t _flags, uint8_t _skip, uint64_t _external);
+#if BX_PLATFORM_OSX
+		/// BGFX_TEXTURE_EXTERNAL_SHARED: m_ptr made in a new IOSurface,
+		/// and m_shared; neither where the IOSurface cannot be made.
+		void createShared(MTL::TextureDescriptor* _desc, uint8_t _bitsPerPixel);
+#endif // BX_PLATFORM_OSX
 		void destroy();
 		void overrideInternal(uintptr_t _ptr);
 
@@ -472,6 +503,7 @@ namespace bgfx { namespace mtl
 		stl::unordered_map<uint64_t, MTL::Texture*> m_ptrViews;
 		MTL::SamplerState* m_sampler;
 		VideoDecoderMtl*   m_videoDecoder;
+		SharedTextureMtl*  m_shared;
 		uint64_t m_flags;
 		uint32_t m_width;
 		uint32_t m_height;
