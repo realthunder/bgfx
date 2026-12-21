@@ -4215,6 +4215,10 @@ namespace bgfx
 		/// are left (bgfx::pollReadbacks). A backend that writes the data
 		/// in readTexture() has none left.
 		virtual uint32_t pollReadbacks() { return 0; }
+		/// Whether the readTexture() calls that follow are polled ones
+		/// (bgfx::readTexturePolled): a boundary's finishReadbacks(true) lands
+		/// those only when their copy is done, never waiting for them.
+		virtual void setReadbackPolled(bool _polled) { BX_UNUSED(_polled); }
 		virtual void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) = 0;
 		virtual void overrideInternal(TextureHandle _handle, uintptr_t _ptr, uint16_t _layerIndex) = 0;
 		virtual uintptr_t getInternal(TextureHandle _handle) = 0;
@@ -5788,7 +5792,7 @@ namespace bgfx
 		/// latency of the reads executed since the last landing.
 		void holdReadbackLatency();
 
-		BGFX_API_FUNC(uint32_t readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip, bool _wait = false) )
+		BGFX_API_FUNC(uint32_t readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip, bool _wait = false, bool _polled = false) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
@@ -5806,7 +5810,9 @@ namespace bgfx
 			cmdbuf.write(_data);
 			cmdbuf.write(_layer);
 			cmdbuf.write(_mip);
-			const uint8_t wait = _wait ? 1 : 0;
+			// 0 lands at the boundary after the one that executes it, 1 at
+			// that one, 2 only through pollReadbacks()
+			const uint8_t wait = _polled ? 2 : (_wait ? 1 : 0);
 			cmdbuf.write(wait);
 			// The copy executes at the frame boundary after this frame. A
 			// read that waits has its data when that boundary returns; one
@@ -6606,6 +6612,9 @@ namespace bgfx
 		/// When the reads executed since the last landing may land, under
 		/// FC_BGFX_READBACK_LATENCY_MS; 0 with none.
 		int64_t m_readbackDue = 0;
+		/// The same for the polled reads (readTexturePolled), which only
+		/// pollReadbacks() holds, never a boundary.
+		int64_t m_readbackPolledDue = 0;
 		bool m_flipped;
 		bool m_flushPrevFrame;
 

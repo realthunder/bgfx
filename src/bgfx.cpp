@@ -3793,17 +3793,27 @@ namespace bgfx
 					uint8_t wait;
 					_cmdbuf.read(wait);
 
+					m_renderCtx->setReadbackPolled(2 == wait);
 					m_renderCtx->readTexture(handle, data, layer, mip);
+					m_renderCtx->setReadbackPolled(false);
 
 					if (0 != readbackLatencyMs() )
 					{
-						m_readbackDue = bx::getHPCounter()
+						const int64_t due = bx::getHPCounter()
 							+ int64_t(readbackLatencyMs() )*bx::getHPFrequency()/1000
 							;
+						if (2 == wait)
+						{
+							m_readbackPolledDue = due;
+						}
+						else
+						{
+							m_readbackDue = due;
+						}
 					}
 
-					if (0 != wait
-					||  readbackAlwaysWaits() )
+					if (1 == wait
+					|| (0 == wait && readbackAlwaysWaits() ) )
 					{
 						holdReadbackLatency();
 						m_renderCtx->finishReadbacks(true);
@@ -5971,12 +5981,29 @@ namespace bgfx
 			m_readbackDue = 0;
 		}
 
+		if (0 != m_readbackPolledDue)
+		{
+			if (bx::getHPCounter() < m_readbackPolledDue)
+			{
+				return 1;
+			}
+
+			m_readbackPolledDue = 0;
+		}
+
 		return m_renderCtx->pollReadbacks();
 	}
 
 	uint32_t pollReadbacks()
 	{
 		return s_ctx->pollReadbacks();
+	}
+
+	uint32_t readTexturePolled(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip)
+	{
+		BX_ASSERT(NULL != _data, "_data can't be NULL");
+		BGFX_CHECK_CAPS(BGFX_CAPS_TEXTURE_READ_BACK, "Texture read-back is not supported!");
+		return s_ctx->readTexture(_handle, _data, _layer, _mip, false, true) - 2;
 	}
 
 	bool readbackAlwaysWaits()

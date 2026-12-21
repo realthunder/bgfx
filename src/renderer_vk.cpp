@@ -2688,6 +2688,7 @@ VK_IMPORT_DEVICE
 			pending.m_data     = _data;
 			pending.m_mip      = _mip;
 			pending.m_fence    = m_cmd.m_completedFence;
+			pending.m_polled   = m_readbackPolled;
 			m_pendingReadbacks.push_back(pending);
 		}
 
@@ -2706,26 +2707,39 @@ VK_IMPORT_DEVICE
 
 			BGFX_PROFILER_SCOPE("finishReadbacks", kColorResource);
 
-			for (const PendingReadback& pending : m_pendingReadbacks)
+			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
 			{
-				if (!_land)
+				PendingReadback& pending = m_pendingReadbacks[ii];
+				if (_land)
 				{
-					VkBuffer buffer = pending.m_buffer;
-					vkDestroy(buffer);
-					recycleMemory(pending.m_memory);
-					continue;
+					// a polled read only when its fence has signalled: never
+					// waited for
+					if (pending.m_polled)
+					{
+						if (VK_SUCCESS != vkGetFenceStatus(m_device, pending.m_fence) )
+						{
+							++ii;
+							continue;
+						}
+					}
+					else
+					{
+						VK_CHECK(vkWaitForFences(m_device, 1, &pending.m_fence, VK_TRUE, UINT64_MAX) );
+					}
+
+					pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
 				}
-
-				VK_CHECK(vkWaitForFences(m_device, 1, &pending.m_fence, VK_TRUE, UINT64_MAX) );
-
-				pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
 
 				VkBuffer buffer = pending.m_buffer;
 				vkDestroy(buffer);
 				recycleMemory(pending.m_memory);
+				m_pendingReadbacks.erase(m_pendingReadbacks.begin() + ii);
 			}
+		}
 
-			m_pendingReadbacks.clear();
+		void setReadbackPolled(bool _polled) override
+		{
+			m_readbackPolled = _polled;
 		}
 
 		/// Lands the reads whose fences have signalled (vkGetFenceStatus);
@@ -5194,9 +5208,12 @@ VK_IMPORT_DEVICE
 			void*                     m_data;
 			uint8_t                   m_mip;
 			VkFence                   m_fence;
+			bool                      m_polled;
 		};
 
 		stl::vector<PendingReadback> m_pendingReadbacks;
+		/// setReadbackPolled(): the reads readTexture() pushes now are polled
+		bool m_readbackPolled = false;
 		CommandQueueVK  m_cmd;
 		VkCommandBuffer m_commandBuffer;
 

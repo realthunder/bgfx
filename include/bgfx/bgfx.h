@@ -3402,6 +3402,28 @@ namespace bgfx
 		, uint8_t _mip = 0
 		);
 
+	/// Read back texture content, landed only by pollReadbacks().
+	///
+	/// A read of readTexture() lands at a frame boundary, which waits for the
+	/// GPU when the copy is not done. This one never makes a boundary wait: a
+	/// boundary lands it only when its copy is done already, and otherwise
+	/// leaves it to pollReadbacks() -- for a caller that polls for its pixels
+	/// between frames and must not have the frames it draws meanwhile wait
+	/// for them.
+	///
+	/// @returns Frame number at which the copy has executed; when the data
+	///   is in place, pollReadbacks() says.
+	///
+	/// @attention Same requirements as readTexture(); single-threaded use, as
+	///   pollReadbacks(). No C99 binding.
+	///
+	uint32_t readTexturePolled(
+		  TextureHandle _handle
+		, void* _data
+		, uint16_t _layer = 0
+		, uint8_t _mip = 0
+		);
+
 	/// Land the reads whose copies the GPU has finished, without waiting.
 	///
 	/// A read lands at the frame boundary readTexture() names, and that

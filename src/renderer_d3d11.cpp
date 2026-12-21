@@ -2033,6 +2033,7 @@ namespace bgfx { namespace d3d11
 					pending.m_width   = srcWidth;
 					pending.m_height  = srcHeight;
 					pending.m_format  = texture.m_textureFormat;
+					pending.m_polled  = m_readbackPolled;
 					m_pendingReadbacks.push_back(pending);
 					return;
 				}
@@ -2097,29 +2098,44 @@ namespace bgfx { namespace d3d11
 
 			BGFX_PROFILER_SCOPE("finishReadbacks", kColorResource);
 
-			for (PendingReadback& pending : m_pendingReadbacks)
+			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
 			{
+				PendingReadback& pending = m_pendingReadbacks[ii];
 				if (_land)
 				{
+					// a polled read only when its copy is done: never waited for
 					D3D11_MAPPED_SUBRESOURCE mapped;
-					if (SUCCEEDED(m_deviceCtx->Map(pending.m_staging, 0, D3D11_MAP_READ, 0, &mapped) ) )
+					const HRESULT hr = m_deviceCtx->Map(pending.m_staging, 0, D3D11_MAP_READ
+						, pending.m_polled ? D3D11_MAP_FLAG_DO_NOT_WAIT : 0
+						, &mapped
+						);
+					if (pending.m_polled
+					&&  DXGI_ERROR_WAS_STILL_DRAWING == hr)
+					{
+						++ii;
+						continue;
+					}
+
+					if (SUCCEEDED(hr) )
 					{
 						copyMapped(mapped, pending.m_data, pending.m_width, pending.m_height, pending.m_format);
 						m_deviceCtx->Unmap(pending.m_staging, 0);
 					}
-				}
 
-				if (_land)
-				{
 					giveReadbackStaging(pending.m_staging);
 				}
 				else
 				{
 					DX_RELEASE_I(pending.m_staging);
 				}
-			}
 
-			m_pendingReadbacks.clear();
+				m_pendingReadbacks.erase(m_pendingReadbacks.begin() + ii);
+			}
+		}
+
+		void setReadbackPolled(bool _polled) override
+		{
+			m_readbackPolled = _polled;
 		}
 
 		/// Lands the reads whose copies are done: their staging textures
@@ -4104,9 +4120,12 @@ namespace bgfx { namespace d3d11
 			uint32_t         m_width;
 			uint32_t         m_height;
 			uint8_t          m_format;
+			bool             m_polled;
 		};
 
 		stl::vector<PendingReadback>  m_pendingReadbacks;
+		/// setReadbackPolled(): the reads readTexture() pushes now are polled
+		bool m_readbackPolled = false;
 		stl::vector<ID3D11Texture2D*> m_readbackStaging;
 
 		/// Direct3D 11.4, for shared textures' fences; NULL without it.

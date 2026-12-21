@@ -1591,6 +1591,7 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 			pending.m_height        = srcHeight;
 			pending.m_layer         = _layer;
 			pending.m_mip           = _mip;
+			pending.m_polled        = m_readbackPolled;
 			m_pendingReadbacks.push_back(pending);
 		}
 
@@ -1611,23 +1612,45 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 
 			NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
 
-			for (const PendingReadback& pending : m_pendingReadbacks)
+			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
 			{
+				PendingReadback& pending = m_pendingReadbacks[ii];
 				if (_land)
 				{
-					pending.m_commandBuffer->waitUntilCompleted();
+					// a polled read only when its command buffer is done:
+					// never waited for
+					const MTL::CommandBufferStatus status = pending.m_commandBuffer->status();
+					if (pending.m_polled
+					&&  MTL::CommandBufferStatusCompleted != status
+					&&  MTL::CommandBufferStatusError     != status)
+					{
+						++ii;
+						continue;
+					}
 
-					MTL::Region region(0, 0, 0, pending.m_width, pending.m_height, 1);
-					pending.m_texture->getBytes(pending.m_data, pending.m_bytesPerRow, 0, region, pending.m_mip, pending.m_layer);
+					if (!pending.m_polled)
+					{
+						pending.m_commandBuffer->waitUntilCompleted();
+					}
+
+					if (MTL::CommandBufferStatusError != pending.m_commandBuffer->status() )
+					{
+						MTL::Region region(0, 0, 0, pending.m_width, pending.m_height, 1);
+						pending.m_texture->getBytes(pending.m_data, pending.m_bytesPerRow, 0, region, pending.m_mip, pending.m_layer);
+					}
 				}
 
 				pending.m_texture->release();
 				pending.m_commandBuffer->release();
+				m_pendingReadbacks.erase(m_pendingReadbacks.begin() + ii);
 			}
 
-			m_pendingReadbacks.clear();
-
 			pool->release();
+		}
+
+		void setReadbackPolled(bool _polled) override
+		{
+			m_readbackPolled = _polled;
 		}
 
 		/// Lands the reads whose command buffers have completed; the others
@@ -3517,7 +3540,10 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 			uint32_t            m_height;
 			uint16_t            m_layer;
 			uint8_t             m_mip;
+			bool                m_polled;
 		};
+		/// setReadbackPolled(): the reads readTexture() pushes now are polled
+		bool m_readbackPolled = false;
 
 		stl::vector<PendingReadback> m_pendingReadbacks;
 
