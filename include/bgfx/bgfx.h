@@ -3452,12 +3452,19 @@ namespace bgfx
 	/// On a backend that does not poll (pollReadbacks() lands nothing), or in
 	/// multi-threaded use, a read lands at its frame boundary, and this says
 	/// so once bgfx::frame() has returned the frame number readTexture()
-	/// would have. A read dropped unread -- its device lost -- answers landed,
-	/// its data unwritten. A ticket never given out answers false.
+	/// would have. A ticket never given out answers false.
+	///
+	/// A read whose copy failed -- the device lost, a command buffer in error
+	/// -- answers landed too, its data never written: `_written`, when given,
+	/// says which, false for such a read, so that a caller never takes the
+	/// buffer's old contents for the pixels it asked for. (A backend's own
+	/// shutdown drops what is pending unread; nothing asks after that.)
+	/// FC_BGFX_READBACK_FAIL_EVERY=N has every Nth polled read answer as one
+	/// that failed, for a test.
 	///
 	/// @attention API thread only. No C99 binding.
 	///
-	bool readbackLanded(uint32_t _ticket);
+	bool readbackLanded(uint32_t _ticket, bool* _written = NULL);
 
 	/// Set texture debug name.
 	///

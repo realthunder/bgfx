@@ -6030,9 +6030,40 @@ namespace bgfx
 		return s_ctx->pollReadbacks();
 	}
 
-	bool Context::readbackLanded(uint32_t _ticket)
+	/// FC_BGFX_READBACK_FAIL_EVERY=N: every Nth polled read answers as one
+	/// whose copy failed (readbackLanded's _written), for a test of what
+	/// a lost device's pictures give. 0 or unset is off.
+	static bool readbackFailsForTest(uint32_t _ticket)
+	{
+		static const uint32_t every = []
+		{
+			const char* env = ::getenv("FC_BGFX_READBACK_FAIL_EVERY");
+			return NULL != env ? uint32_t(bx::max(0, ::atoi(env) ) ) : 0u;
+		}();
+		return 0 != every && 0 == _ticket % every;
+	}
+
+	bool Context::readbackLanded(uint32_t _ticket, bool* _written)
 	{
 		BGFX_CHECK_API_THREAD();
+
+		// whether the landed read's data is there, when asked
+		auto landed = [&]()
+		{
+			if (NULL != _written)
+			{
+				*_written = !readbackFailsForTest(_ticket)
+					&& !(m_rendererInitialized && m_renderCtx->readbackFailed(_ticket) )
+					;
+			}
+
+			return true;
+		};
+
+		if (NULL != _written)
+		{
+			*_written = false;
+		}
 
 		if (0 == _ticket
 		||  _ticket - 1 >= m_readbackTicket)
@@ -6052,7 +6083,7 @@ namespace bgfx
 		if (ii == m_readbackTickets.size() )
 		{
 			// answered landed before, or forgotten long after it landed
-			return true;
+			return landed();
 		}
 
 		const ReadbackTicket& info = m_readbackTickets[ii];
@@ -6086,12 +6117,12 @@ namespace bgfx
 		}
 
 		m_readbackTickets.erase(m_readbackTickets.begin() + ii);
-		return true;
+		return landed();
 	}
 
-	bool readbackLanded(uint32_t _ticket)
+	bool readbackLanded(uint32_t _ticket, bool* _written)
 	{
-		return s_ctx->readbackLanded(_ticket);
+		return s_ctx->readbackLanded(_ticket, _written);
 	}
 
 	void Context::pruneReadbackTickets(uint32_t _frameNum)

@@ -4227,6 +4227,37 @@ namespace bgfx
 		/// Whether this backend lands reads when polled (pollReadbacks()) and
 		/// knows which are pending (readbackPending()).
 		virtual bool pollsReadbacks() const { return false; }
+
+		/// The polled reads whose copy failed -- the device lost or the
+		/// command buffer in error -- and whose data was therefore never
+		/// written (bgfx::readbackLanded's _written). The last 64.
+		stl::vector<uint32_t> m_readbackFailed;
+		void noteReadbackFailed(uint32_t _ticket)
+		{
+			if (0 == _ticket)
+			{
+				return;
+			}
+
+			if (m_readbackFailed.size() >= 64)
+			{
+				m_readbackFailed.erase(m_readbackFailed.begin() );
+			}
+
+			m_readbackFailed.push_back(_ticket);
+		}
+		bool readbackFailed(uint32_t _ticket) const
+		{
+			for (const uint32_t ticket : m_readbackFailed)
+			{
+				if (_ticket == ticket)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
 		virtual void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) = 0;
 		virtual void overrideInternal(TextureHandle _handle, uintptr_t _ptr, uint16_t _layerIndex) = 0;
 		virtual uintptr_t getInternal(TextureHandle _handle) = 0;
@@ -5796,7 +5827,7 @@ namespace bgfx
 
 		BGFX_API_FUNC(uint32_t pollReadbacks() );
 
-		BGFX_API_FUNC(bool readbackLanded(uint32_t _ticket) );
+		BGFX_API_FUNC(bool readbackLanded(uint32_t _ticket, bool* _written) );
 
 		/// Forgets the tickets of reads landed long ago that nobody asked
 		/// about (readbackLanded); called at each frame.

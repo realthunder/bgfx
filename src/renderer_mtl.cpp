@@ -1638,6 +1638,10 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 						MTL::Region region(0, 0, 0, pending.m_width, pending.m_height, 1);
 						pending.m_texture->getBytes(pending.m_data, pending.m_bytesPerRow, 0, region, pending.m_mip, pending.m_layer);
 					}
+					else
+					{
+						noteReadbackFailed(pending.m_polled);
+					}
 				}
 
 				pending.m_texture->release();
@@ -1703,6 +1707,10 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 				{
 					MTL::Region region(0, 0, 0, pending.m_width, pending.m_height, 1);
 					pending.m_texture->getBytes(pending.m_data, pending.m_bytesPerRow, 0, region, pending.m_mip, pending.m_layer);
+				}
+				else
+				{
+					noteReadbackFailed(pending.m_polled);
 				}
 
 				pending.m_texture->release();

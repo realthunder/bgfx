@@ -2714,9 +2714,11 @@ VK_IMPORT_DEVICE
 				{
 					// a polled read only when its fence has signalled: never
 					// waited for
+					VkResult status = VK_SUCCESS;
 					if (pending.m_polled)
 					{
-						if (VK_SUCCESS != vkGetFenceStatus(m_device, pending.m_fence) )
+						status = vkGetFenceStatus(m_device, pending.m_fence);
+						if (VK_NOT_READY == status)
 						{
 							++ii;
 							continue;
@@ -2727,7 +2729,16 @@ VK_IMPORT_DEVICE
 						VK_CHECK(vkWaitForFences(m_device, 1, &pending.m_fence, VK_TRUE, UINT64_MAX) );
 					}
 
-					pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
+					// a fence in error (the device lost): the copy never ran,
+					// and its read lands unwritten
+					if (VK_SUCCESS == status)
+					{
+						pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
+					}
+					else
+					{
+						noteReadbackFailed(pending.m_polled);
+					}
 				}
 
 				VkBuffer buffer = pending.m_buffer;
@@ -2779,13 +2790,23 @@ VK_IMPORT_DEVICE
 			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
 			{
 				PendingReadback& pending = m_pendingReadbacks[ii];
-				if (VK_SUCCESS != vkGetFenceStatus(m_device, pending.m_fence) )
+				const VkResult status = vkGetFenceStatus(m_device, pending.m_fence);
+				if (VK_NOT_READY == status)
 				{
 					++ii;
 					continue;
 				}
 
-				pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
+				// a fence in error (the device lost): the copy never ran, and
+				// its read lands unwritten
+				if (VK_SUCCESS == status)
+				{
+					pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
+				}
+				else
+				{
+					noteReadbackFailed(pending.m_polled);
+				}
 
 				VkBuffer buffer = pending.m_buffer;
 				vkDestroy(buffer);

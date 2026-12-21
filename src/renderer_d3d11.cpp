@@ -2129,6 +2129,10 @@ namespace bgfx { namespace d3d11
 						copyMapped(mapped, pending.m_data, pending.m_width, pending.m_height, pending.m_format);
 						m_deviceCtx->Unmap(pending.m_staging, 0);
 					}
+					else
+					{
+						noteReadbackFailed(pending.m_polled);
+					}
 
 					giveReadbackStaging(pending.m_staging);
 				}
@@ -2199,6 +2203,10 @@ namespace bgfx { namespace d3d11
 				{
 					copyMapped(mapped, pending.m_data, pending.m_width, pending.m_height, pending.m_format);
 					m_deviceCtx->Unmap(pending.m_staging, 0);
+				}
+				else
+				{
+					noteReadbackFailed(pending.m_polled);
 				}
 
 				giveReadbackStaging(pending.m_staging);
