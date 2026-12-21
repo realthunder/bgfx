@@ -2964,6 +2964,7 @@ namespace bgfx
 					// The previous frame's readbacks, due by the frame this
 					// one returns (Context::readTexture).
 					BGFX_PROFILER_SCOPE("bgfx/Finish readbacks", kColorResource);
+					holdReadbackLatency();
 					m_renderCtx->finishReadbacks(true);
 				}
 
@@ -3794,9 +3795,17 @@ namespace bgfx
 
 					m_renderCtx->readTexture(handle, data, layer, mip);
 
+					if (0 != readbackLatencyMs() )
+					{
+						m_readbackDue = bx::getHPCounter()
+							+ int64_t(readbackLatencyMs() )*bx::getHPFrequency()/1000
+							;
+					}
+
 					if (0 != wait
 					||  readbackAlwaysWaits() )
 					{
+						holdReadbackLatency();
 						m_renderCtx->finishReadbacks(true);
 					}
 				}
@@ -5913,6 +5922,61 @@ namespace bgfx
 		BX_ASSERT(NULL != _data, "_data can't be NULL");
 		BGFX_CHECK_CAPS(BGFX_CAPS_TEXTURE_READ_BACK, "Texture read-back is not supported!");
 		return s_ctx->readTexture(_handle, _data, _layer, _mip, true);
+	}
+
+	uint32_t readbackLatencyMs()
+	{
+		static const uint32_t ms = []
+		{
+			const char* env = ::getenv("FC_BGFX_READBACK_LATENCY_MS");
+			return NULL != env ? uint32_t(bx::max(0, ::atoi(env) ) ) : 0u;
+		}();
+		return ms;
+	}
+
+	void Context::holdReadbackLatency()
+	{
+		if (0 == m_readbackDue)
+		{
+			return;
+		}
+
+		const int64_t now = bx::getHPCounter();
+		if (now < m_readbackDue)
+		{
+			bx::sleep(uint32_t( (m_readbackDue - now)*1000/bx::getHPFrequency() ) + 1);
+		}
+
+		m_readbackDue = 0;
+	}
+
+	uint32_t Context::pollReadbacks()
+	{
+		BGFX_CHECK_API_THREAD();
+		BX_ASSERT(m_singleThreaded, "pollReadbacks() lands reads on the render thread: single-threaded use only.");
+
+		if (!m_singleThreaded
+		||  !m_rendererInitialized)
+		{
+			return 0;
+		}
+
+		if (0 != m_readbackDue)
+		{
+			if (bx::getHPCounter() < m_readbackDue)
+			{
+				return 1;
+			}
+
+			m_readbackDue = 0;
+		}
+
+		return m_renderCtx->pollReadbacks();
+	}
+
+	uint32_t pollReadbacks()
+	{
+		return s_ctx->pollReadbacks();
 	}
 
 	bool readbackAlwaysWaits()

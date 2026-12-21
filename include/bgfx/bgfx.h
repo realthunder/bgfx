@@ -3402,6 +3402,24 @@ namespace bgfx
 		, uint8_t _mip = 0
 		);
 
+	/// Land the reads whose copies the GPU has finished, without waiting.
+	///
+	/// A read lands at the frame boundary readTexture() names, and that
+	/// boundary waits for the GPU when the copy is not done -- the whole
+	/// of a frame on a slow GPU, with nothing else running. A caller that
+	/// would rather keep its own work going asks here between its turns
+	/// instead: each read whose copy is done is written now, and the ones
+	/// still pending are left for a later call or for the boundary.
+	///
+	/// @returns How many reads are still pending; 0 when every read asked
+	///   for so far has its data.
+	///
+	/// @attention Single-threaded use only (the API thread renders): it
+	///   lands reads on the render thread. Elsewhere it returns 0 and the
+	///   reads land at their boundaries as before. No C99 binding.
+	///
+	uint32_t pollReadbacks();
+
 	/// Set texture debug name.
 	///
 	/// @param[in] _handle Texture handle.

@@ -1630,6 +1630,47 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 			pool->release();
 		}
 
+		/// Lands the reads whose command buffers have completed; the others
+		/// stay pending. One that ended in an error is dropped unread, as
+		/// finishReadbacks() would read whatever the texture holds.
+		uint32_t pollReadbacks() override
+		{
+			if (m_pendingReadbacks.empty() )
+			{
+				return 0;
+			}
+
+			BGFX_PROFILER_SCOPE("pollReadbacks", kColorResource);
+
+			NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+
+			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
+			{
+				PendingReadback& pending = m_pendingReadbacks[ii];
+				const MTL::CommandBufferStatus status = pending.m_commandBuffer->status();
+				if (MTL::CommandBufferStatusCompleted != status
+				&&  MTL::CommandBufferStatusError     != status)
+				{
+					++ii;
+					continue;
+				}
+
+				if (MTL::CommandBufferStatusCompleted == status)
+				{
+					MTL::Region region(0, 0, 0, pending.m_width, pending.m_height, 1);
+					pending.m_texture->getBytes(pending.m_data, pending.m_bytesPerRow, 0, region, pending.m_mip, pending.m_layer);
+				}
+
+				pending.m_texture->release();
+				pending.m_commandBuffer->release();
+				m_pendingReadbacks.erase(m_pendingReadbacks.begin() + ii);
+			}
+
+			pool->release();
+
+			return uint32_t(m_pendingReadbacks.size() );
+		}
+
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) override
 		{
 			TextureMtl& texture = m_textures[_handle.idx];

@@ -2122,6 +2122,47 @@ namespace bgfx { namespace d3d11
 			m_pendingReadbacks.clear();
 		}
 
+		/// Lands the reads whose copies are done: their staging textures
+		/// mapped with D3D11_MAP_FLAG_DO_NOT_WAIT, which answers
+		/// DXGI_ERROR_WAS_STILL_DRAWING for one the GPU has not finished
+		/// -- that one stays pending. The context is flushed first: a copy
+		/// still in its command buffer would never finish however long it
+		/// is polled for.
+		uint32_t pollReadbacks() override
+		{
+			if (m_pendingReadbacks.empty() )
+			{
+				return 0;
+			}
+
+			BGFX_PROFILER_SCOPE("pollReadbacks", kColorResource);
+
+			m_deviceCtx->Flush();
+
+			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
+			{
+				PendingReadback& pending = m_pendingReadbacks[ii];
+				D3D11_MAPPED_SUBRESOURCE mapped;
+				const HRESULT hr = m_deviceCtx->Map(pending.m_staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+				if (DXGI_ERROR_WAS_STILL_DRAWING == hr)
+				{
+					++ii;
+					continue;
+				}
+
+				if (SUCCEEDED(hr) )
+				{
+					copyMapped(mapped, pending.m_data, pending.m_width, pending.m_height, pending.m_format);
+					m_deviceCtx->Unmap(pending.m_staging, 0);
+				}
+
+				giveReadbackStaging(pending.m_staging);
+				m_pendingReadbacks.erase(m_pendingReadbacks.begin() + ii);
+			}
+
+			return uint32_t(m_pendingReadbacks.size() );
+		}
+
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) override
 		{
 			TextureD3D11& texture = m_textures[_handle.idx];

@@ -2728,6 +2728,39 @@ VK_IMPORT_DEVICE
 			m_pendingReadbacks.clear();
 		}
 
+		/// Lands the reads whose fences have signalled (vkGetFenceStatus);
+		/// the others stay pending. As in finishReadbacks(), a fence reset
+		/// and reused since stands for a later submission, which signals
+		/// after the copy's.
+		uint32_t pollReadbacks() override
+		{
+			if (m_pendingReadbacks.empty() )
+			{
+				return 0;
+			}
+
+			BGFX_PROFILER_SCOPE("pollReadbacks", kColorResource);
+
+			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
+			{
+				PendingReadback& pending = m_pendingReadbacks[ii];
+				if (VK_SUCCESS != vkGetFenceStatus(m_device, pending.m_fence) )
+				{
+					++ii;
+					continue;
+				}
+
+				pending.m_readback.readback(pending.m_memory.mem, pending.m_memory.offset, pending.m_data, pending.m_mip);
+
+				VkBuffer buffer = pending.m_buffer;
+				vkDestroy(buffer);
+				recycleMemory(pending.m_memory);
+				m_pendingReadbacks.erase(m_pendingReadbacks.begin() + ii);
+			}
+
+			return uint32_t(m_pendingReadbacks.size() );
+		}
+
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) override
 		{
 			const TextureVK& texture = m_textures[_handle.idx];

@@ -4166,6 +4166,12 @@ namespace bgfx
 	/// that executes it (RendererContextI::finishReadbacks).
 	bool readbackAlwaysWaits();
 
+	/// FC_BGFX_READBACK_LATENCY_MS: a read is not landed until this long
+	/// after the boundary that executed its copy -- a GPU that slow, on any
+	/// machine, for a test of the wait (bgfx::pollReadbacks). 0 or unset
+	/// is off.
+	uint32_t readbackLatencyMs();
+
 	struct BX_NO_VTABLE RendererContextI
 	{
 		virtual ~RendererContextI() = 0;
@@ -4204,6 +4210,11 @@ namespace bgfx
 		/// whole frame of the application's CPU work by then, so the wait
 		/// is normally none.
 		virtual void finishReadbacks(bool _land) { BX_UNUSED(_land); }
+		/// Lands every readTexture() still pending whose copy the GPU has
+		/// finished, without waiting for the others, and returns how many
+		/// are left (bgfx::pollReadbacks). A backend that writes the data
+		/// in readTexture() has none left.
+		virtual uint32_t pollReadbacks() { return 0; }
 		virtual void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) = 0;
 		virtual void overrideInternal(TextureHandle _handle, uintptr_t _ptr, uint16_t _layerIndex) = 0;
 		virtual uintptr_t getInternal(TextureHandle _handle) = 0;
@@ -5771,6 +5782,12 @@ namespace bgfx
 			textureDecRef(_handle);
 		}
 
+		BGFX_API_FUNC(uint32_t pollReadbacks() );
+
+		/// FC_BGFX_READBACK_LATENCY_MS: waits out what is left of the
+		/// latency of the reads executed since the last landing.
+		void holdReadbackLatency();
+
 		BGFX_API_FUNC(uint32_t readTexture(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip, bool _wait = false) )
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
@@ -6586,6 +6603,9 @@ namespace bgfx
 		bool m_exit;
 		bool m_flipAfterRender;
 		bool m_singleThreaded;
+		/// When the reads executed since the last landing may land, under
+		/// FC_BGFX_READBACK_LATENCY_MS; 0 with none.
+		int64_t m_readbackDue = 0;
 		bool m_flipped;
 		bool m_flushPrevFrame;
 

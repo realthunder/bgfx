@@ -174,6 +174,7 @@
 			VK_IMPORT_DEVICE_FUNC(false, vkQueueSubmit);                              \
 			VK_IMPORT_DEVICE_FUNC(false, vkQueueWaitIdle);                            \
 			VK_IMPORT_DEVICE_FUNC(false, vkDeviceWaitIdle);                           \
+			VK_IMPORT_DEVICE_FUNC(false, vkGetFenceStatus);                           \
 			VK_IMPORT_DEVICE_FUNC(false, vkWaitForFences);                            \
 			VK_IMPORT_DEVICE_FUNC(false, vkBeginCommandBuffer);                       \
 			VK_IMPORT_DEVICE_FUNC(false, vkEndCommandBuffer);                         \
