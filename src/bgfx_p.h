@@ -4215,10 +4215,18 @@ namespace bgfx
 		/// are left (bgfx::pollReadbacks). A backend that writes the data
 		/// in readTexture() has none left.
 		virtual uint32_t pollReadbacks() { return 0; }
-		/// Whether the readTexture() calls that follow are polled ones
-		/// (bgfx::readTexturePolled): a boundary's finishReadbacks(true) lands
-		/// those only when their copy is done, never waiting for them.
-		virtual void setReadbackPolled(bool _polled) { BX_UNUSED(_polled); }
+		/// Whether the readTexture() call that follows is a polled one
+		/// (bgfx::readTexturePolled), and its ticket; 0 for one that is not.
+		/// A boundary's finishReadbacks(true) lands a polled read only when
+		/// its copy is done, never waiting for it.
+		virtual void setReadbackPolled(uint32_t _ticket) { BX_UNUSED(_ticket); }
+		/// Whether the polled read with this ticket is still waiting for its
+		/// copy. Only a backend that pollsReadbacks() answers; any other lands
+		/// every read at its boundary, which bgfx::readbackLanded() counts.
+		virtual bool readbackPending(uint32_t _ticket) { BX_UNUSED(_ticket); return false; }
+		/// Whether this backend lands reads when polled (pollReadbacks()) and
+		/// knows which are pending (readbackPending()).
+		virtual bool pollsReadbacks() const { return false; }
 		virtual void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) = 0;
 		virtual void overrideInternal(TextureHandle _handle, uintptr_t _ptr, uint16_t _layerIndex) = 0;
 		virtual uintptr_t getInternal(TextureHandle _handle) = 0;
@@ -5788,6 +5796,12 @@ namespace bgfx
 
 		BGFX_API_FUNC(uint32_t pollReadbacks() );
 
+		BGFX_API_FUNC(bool readbackLanded(uint32_t _ticket) );
+
+		/// Forgets the tickets of reads landed long ago that nobody asked
+		/// about (readbackLanded); called at each frame.
+		void pruneReadbackTickets(uint32_t _frameNum);
+
 		/// FC_BGFX_READBACK_LATENCY_MS: waits out what is left of the
 		/// latency of the reads executed since the last landing.
 		void holdReadbackLatency();
@@ -5818,7 +5832,27 @@ namespace bgfx
 			// read that waits has its data when that boundary returns; one
 			// that does not, when the boundary after it returns
 			// (RendererContextI::finishReadbacks).
-			return m_submit->m_frameNum + (_wait ? 1 : 2);
+			const uint32_t readyFrame = m_submit->m_frameNum + (_wait ? 1 : 2);
+			// A polled read is known by its ticket (bgfx::readbackLanded): one
+			// for each read, counting up, never 0
+			uint32_t ticket = 0;
+			if (_polled)
+			{
+				ticket = ++m_readbackTicket;
+				if (0 == ticket)
+				{
+					ticket = ++m_readbackTicket;
+				}
+
+				ReadbackTicket info;
+				info.m_ticket     = ticket;
+				info.m_readyFrame = readyFrame;
+				info.m_due        = 0;
+				m_readbackTickets.push_back(info);
+			}
+
+			cmdbuf.write(ticket);
+			return _polled ? ticket : readyFrame;
 		}
 
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers)
@@ -6612,9 +6646,24 @@ namespace bgfx
 		/// When the reads executed since the last landing may land, under
 		/// FC_BGFX_READBACK_LATENCY_MS; 0 with none.
 		int64_t m_readbackDue = 0;
-		/// The same for the polled reads (readTexturePolled), which only
-		/// pollReadbacks() holds, never a boundary.
-		int64_t m_readbackPolledDue = 0;
+		/// The polled reads (readTexturePolled) not yet answered landed
+		/// (readbackLanded), by ticket.
+		struct ReadbackTicket
+		{
+			uint32_t m_ticket;
+			/// The frame by which a backend that does not poll has landed it.
+			uint32_t m_readyFrame;
+			/// Under FC_BGFX_READBACK_LATENCY_MS: when this read may land,
+			/// counted from the boundary that executed its copy; 0 with none.
+			int64_t m_due;
+		};
+		stl::vector<ReadbackTicket> m_readbackTickets;
+		/// The last ticket given out (readTexturePolled), and the last whose
+		/// copy a boundary has executed.
+		uint32_t m_readbackTicket = 0;
+		uint32_t m_readbackTicketExecuted = 0;
+		/// What the last bgfx::frame() returned.
+		uint32_t m_frameReturned = 0;
 		bool m_flipped;
 		bool m_flushPrevFrame;
 

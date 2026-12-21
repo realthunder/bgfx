@@ -3411,8 +3411,11 @@ namespace bgfx
 	/// between frames and must not have the frames it draws meanwhile wait
 	/// for them.
 	///
-	/// @returns Frame number at which the copy has executed; when the data
-	///   is in place, pollReadbacks() says.
+	/// @returns The read's ticket, for readbackLanded(): one for each read,
+	///   counting up from 1, never 0, and never the same for two reads until
+	///   2^32 - 1 of them have been asked for. A read is known by its ticket
+	///   alone: a buffer freed or used again for another read does not make
+	///   one read answer for another.
 	///
 	/// @attention Same requirements as readTexture(); single-threaded use, as
 	///   pollReadbacks(). No C99 binding.
@@ -3441,6 +3444,20 @@ namespace bgfx
 	///   reads land at their boundaries as before. No C99 binding.
 	///
 	uint32_t pollReadbacks();
+
+	/// Whether the read of readTexturePolled() with this ticket has its data
+	/// in place. Lands the reads whose copies are done first, as
+	/// pollReadbacks(), never waiting for the GPU.
+	///
+	/// On a backend that does not poll (pollReadbacks() lands nothing), or in
+	/// multi-threaded use, a read lands at its frame boundary, and this says
+	/// so once bgfx::frame() has returned the frame number readTexture()
+	/// would have. A read dropped unread -- its device lost -- answers landed,
+	/// its data unwritten. A ticket never given out answers false.
+	///
+	/// @attention API thread only. No C99 binding.
+	///
+	bool readbackLanded(uint32_t _ticket);
 
 	/// Set texture debug name.
 	///

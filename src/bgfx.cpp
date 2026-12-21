@@ -2813,6 +2813,12 @@ namespace bgfx
 
 		m_encoder[0].begin(m_submit, 0);
 
+		m_frameReturned = frameNum;
+		if (!m_readbackTickets.empty() )
+		{
+			pruneReadbackTickets(frameNum);
+		}
+
 		return frameNum;
 	}
 
@@ -3793,18 +3799,38 @@ namespace bgfx
 					uint8_t wait;
 					_cmdbuf.read(wait);
 
-					m_renderCtx->setReadbackPolled(2 == wait);
+					uint32_t ticket;
+					_cmdbuf.read(ticket);
+
+					m_renderCtx->setReadbackPolled(ticket);
 					m_renderCtx->readTexture(handle, data, layer, mip);
-					m_renderCtx->setReadbackPolled(false);
+					m_renderCtx->setReadbackPolled(0);
+
+					if (0 != ticket)
+					{
+						m_readbackTicketExecuted = ticket;
+					}
 
 					if (0 != readbackLatencyMs() )
 					{
 						const int64_t due = bx::getHPCounter()
 							+ int64_t(readbackLatencyMs() )*bx::getHPFrequency()/1000
 							;
-						if (2 == wait)
+						if (0 != ticket)
 						{
-							m_readbackPolledDue = due;
+							// each polled read held for its own latency: in
+							// single-threaded use the table is this thread's
+							if (m_singleThreaded)
+							{
+								for (ReadbackTicket& info : m_readbackTickets)
+								{
+									if (ticket == info.m_ticket)
+									{
+										info.m_due = due;
+										break;
+									}
+								}
+							}
 						}
 						else
 						{
@@ -5981,17 +6007,22 @@ namespace bgfx
 			m_readbackDue = 0;
 		}
 
-		if (0 != m_readbackPolledDue)
-		{
-			if (bx::getHPCounter() < m_readbackPolledDue)
-			{
-				return 1;
-			}
+		uint32_t pending = m_renderCtx->pollReadbacks();
 
-			m_readbackPolledDue = 0;
+		// a polled read the backend has landed is pending still while its
+		// latency under FC_BGFX_READBACK_LATENCY_MS lasts
+		const int64_t now = bx::getHPCounter();
+		for (const ReadbackTicket& info : m_readbackTickets)
+		{
+			if (0 != info.m_due
+			&&  now < info.m_due
+			&&  !m_renderCtx->readbackPending(info.m_ticket) )
+			{
+				++pending;
+			}
 		}
 
-		return m_renderCtx->pollReadbacks();
+		return pending;
 	}
 
 	uint32_t pollReadbacks()
@@ -5999,11 +6030,95 @@ namespace bgfx
 		return s_ctx->pollReadbacks();
 	}
 
+	bool Context::readbackLanded(uint32_t _ticket)
+	{
+		BGFX_CHECK_API_THREAD();
+
+		if (0 == _ticket
+		||  _ticket - 1 >= m_readbackTicket)
+		{
+			return false;
+		}
+
+		uint32_t ii = 0;
+		for (const uint32_t num = uint32_t(m_readbackTickets.size() ); ii < num; ++ii)
+		{
+			if (_ticket == m_readbackTickets[ii].m_ticket)
+			{
+				break;
+			}
+		}
+
+		if (ii == m_readbackTickets.size() )
+		{
+			// answered landed before, or forgotten long after it landed
+			return true;
+		}
+
+		const ReadbackTicket& info = m_readbackTickets[ii];
+		if (!m_rendererInitialized
+		||  _ticket - 1 >= m_readbackTicketExecuted)
+		{
+			return false;
+		}
+
+		if (0 != info.m_due
+		&&  bx::getHPCounter() < info.m_due)
+		{
+			return false;
+		}
+
+		if (m_singleThreaded
+		&&  m_renderCtx->pollsReadbacks() )
+		{
+			if (m_renderCtx->readbackPending(_ticket) )
+			{
+				m_renderCtx->pollReadbacks();
+				if (m_renderCtx->readbackPending(_ticket) )
+				{
+					return false;
+				}
+			}
+		}
+		else if (int32_t(m_frameReturned - info.m_readyFrame) < 0)
+		{
+			return false;
+		}
+
+		m_readbackTickets.erase(m_readbackTickets.begin() + ii);
+		return true;
+	}
+
+	bool readbackLanded(uint32_t _ticket)
+	{
+		return s_ctx->readbackLanded(_ticket);
+	}
+
+	void Context::pruneReadbackTickets(uint32_t _frameNum)
+	{
+		// A ticket nobody asks about is forgotten a good while after its read
+		// has landed; readbackLanded() still answers it landed then.
+		const int64_t now = bx::getHPCounter();
+		for (uint32_t ii = 0; ii < uint32_t(m_readbackTickets.size() ); )
+		{
+			const ReadbackTicket& info = m_readbackTickets[ii];
+			if (int32_t(_frameNum - info.m_readyFrame) > 1024
+			&&  (0 == info.m_due || now >= info.m_due)
+			&&  !(m_rendererInitialized && m_renderCtx->readbackPending(info.m_ticket) ) )
+			{
+				m_readbackTickets.erase(m_readbackTickets.begin() + ii);
+				continue;
+			}
+
+			++ii;
+		}
+	}
+
 	uint32_t readTexturePolled(TextureHandle _handle, void* _data, uint16_t _layer, uint8_t _mip)
 	{
 		BX_ASSERT(NULL != _data, "_data can't be NULL");
 		BGFX_CHECK_CAPS(BGFX_CAPS_TEXTURE_READ_BACK, "Texture read-back is not supported!");
-		return s_ctx->readTexture(_handle, _data, _layer, _mip, false, true) - 2;
+		return s_ctx->readTexture(_handle, _data, _layer, _mip, false, true);
 	}
 
 	bool readbackAlwaysWaits()

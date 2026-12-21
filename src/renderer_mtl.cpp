@@ -1648,9 +1648,30 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 			pool->release();
 		}
 
-		void setReadbackPolled(bool _polled) override
+		void setReadbackPolled(uint32_t _ticket) override
 		{
-			m_readbackPolled = _polled;
+			m_readbackPolled = _ticket;
+		}
+
+		/// Whether the polled read with this ticket is still waiting for its
+		/// copy (bgfx::readbackLanded): a read is pending from the boundary
+		/// that executes it until a boundary or pollReadbacks() lands it.
+		bool readbackPending(uint32_t _ticket) override
+		{
+			for (const PendingReadback& pending : m_pendingReadbacks)
+			{
+				if (_ticket == pending.m_polled)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		bool pollsReadbacks() const override
+		{
+			return true;
 		}
 
 		/// Lands the reads whose command buffers have completed; the others
@@ -3540,10 +3561,11 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 			uint32_t            m_height;
 			uint16_t            m_layer;
 			uint8_t             m_mip;
-			bool                m_polled;
+			uint32_t            m_polled; ///< the read's ticket when polled, else 0
 		};
-		/// setReadbackPolled(): the reads readTexture() pushes now are polled
-		bool m_readbackPolled = false;
+		/// setReadbackPolled(): the ticket of the polled read readTexture()
+		/// pushes now, or 0
+		uint32_t m_readbackPolled = 0;
 
 		stl::vector<PendingReadback> m_pendingReadbacks;
 

@@ -2141,9 +2141,30 @@ namespace bgfx { namespace d3d11
 			}
 		}
 
-		void setReadbackPolled(bool _polled) override
+		void setReadbackPolled(uint32_t _ticket) override
 		{
-			m_readbackPolled = _polled;
+			m_readbackPolled = _ticket;
+		}
+
+		/// Whether the polled read with this ticket is still waiting for its
+		/// copy (bgfx::readbackLanded): a read is pending from the boundary
+		/// that executes it until a boundary or pollReadbacks() lands it.
+		bool readbackPending(uint32_t _ticket) override
+		{
+			for (const PendingReadback& pending : m_pendingReadbacks)
+			{
+				if (_ticket == pending.m_polled)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		bool pollsReadbacks() const override
+		{
+			return true;
 		}
 
 		/// Lands the reads whose copies are done: their staging textures
@@ -4128,12 +4149,13 @@ namespace bgfx { namespace d3d11
 			uint32_t         m_width;
 			uint32_t         m_height;
 			uint8_t          m_format;
-			bool             m_polled;
+			uint32_t         m_polled; ///< the read's ticket when polled, else 0
 		};
 
 		stl::vector<PendingReadback>  m_pendingReadbacks;
-		/// setReadbackPolled(): the reads readTexture() pushes now are polled
-		bool m_readbackPolled = false;
+		/// setReadbackPolled(): the ticket of the polled read readTexture()
+		/// pushes now, or 0
+		uint32_t m_readbackPolled = 0;
 		stl::vector<ID3D11Texture2D*> m_readbackStaging;
 
 		/// Direct3D 11.4, for shared textures' fences; NULL without it.
