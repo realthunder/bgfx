@@ -10,6 +10,14 @@
 #	include "video_d3d11.h"
 #	include <bx/pixelformat.h>
 
+// The polled readback asks a staging copy with D3D11_MAP_FLAG_DO_NOT_WAIT, which answers
+// DXGI_ERROR_WAS_STILL_DRAWING while the GPU has not finished it. The DirectX headers'
+// stubs a Linux build compiles this file against (directx-headers/include/wsl/stubs)
+// define the device-lost codes but not this one.
+#	ifndef DXGI_ERROR_WAS_STILL_DRAWING
+#		define DXGI_ERROR_WAS_STILL_DRAWING ((HRESULT)0x887A000AL)
+#	endif // DXGI_ERROR_WAS_STILL_DRAWING
+
 namespace bgfx { namespace d3d11
 {
 	static wchar_t s_viewNameW[BGFX_CONFIG_MAX_VIEWS][BGFX_CONFIG_MAX_VIEW_NAME];
