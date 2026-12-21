@@ -3462,9 +3462,14 @@ namespace bgfx
 	/// FC_BGFX_READBACK_FAIL_EVERY=N has every Nth polled read answer as one
 	/// that failed, for a test.
 	///
+	/// `_poll` false: only what has landed already -- at a frame boundary, or
+	/// by an earlier poll -- is answered, and nothing is asked of the device.
+	/// For a caller inside a frame, where a poll's flush could wait for a GPU
+	/// that is behind.
+	///
 	/// @attention API thread only. No C99 binding.
 	///
-	bool readbackLanded(uint32_t _ticket, bool* _written = NULL);
+	bool readbackLanded(uint32_t _ticket, bool* _written = NULL, bool _poll = true);
 
 	/// Set texture debug name.
 	///

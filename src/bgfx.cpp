@@ -6043,7 +6043,7 @@ namespace bgfx
 		return 0 != every && 0 == _ticket % every;
 	}
 
-	bool Context::readbackLanded(uint32_t _ticket, bool* _written)
+	bool Context::readbackLanded(uint32_t _ticket, bool* _written, bool _poll)
 	{
 		BGFX_CHECK_API_THREAD();
 
@@ -6104,6 +6104,11 @@ namespace bgfx
 		{
 			if (m_renderCtx->readbackPending(_ticket) )
 			{
+				if (!_poll)
+				{
+					return false;
+				}
+
 				m_renderCtx->pollReadbacks();
 				if (m_renderCtx->readbackPending(_ticket) )
 				{
@@ -6120,9 +6125,9 @@ namespace bgfx
 		return landed();
 	}
 
-	bool readbackLanded(uint32_t _ticket, bool* _written)
+	bool readbackLanded(uint32_t _ticket, bool* _written, bool _poll)
 	{
-		return s_ctx->readbackLanded(_ticket, _written);
+		return s_ctx->readbackLanded(_ticket, _written, _poll);
 	}
 
 	void Context::pruneReadbackTickets(uint32_t _frameNum)

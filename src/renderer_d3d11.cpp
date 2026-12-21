@@ -2043,6 +2043,7 @@ namespace bgfx { namespace d3d11
 					pending.m_format  = texture.m_textureFormat;
 					pending.m_polled  = m_readbackPolled;
 					m_pendingReadbacks.push_back(pending);
+					m_readbackFlushOwed = true;
 					return;
 				}
 			}
@@ -2174,9 +2175,11 @@ namespace bgfx { namespace d3d11
 		/// Lands the reads whose copies are done: their staging textures
 		/// mapped with D3D11_MAP_FLAG_DO_NOT_WAIT, which answers
 		/// DXGI_ERROR_WAS_STILL_DRAWING for one the GPU has not finished
-		/// -- that one stays pending. The context is flushed first: a copy
-		/// still in its command buffer would never finish however long it
-		/// is polled for.
+		/// -- that one stays pending. The context is flushed once for the
+		/// reads queued since the last flush: a copy still in its command
+		/// buffer would never finish however long it is polled for. Not on
+		/// every poll: a driver whose GPU is behind makes a Flush wait for it
+		/// (Intel's throttles there), and a poll is asked over and over.
 		uint32_t pollReadbacks() override
 		{
 			if (m_pendingReadbacks.empty() )
@@ -2186,7 +2189,11 @@ namespace bgfx { namespace d3d11
 
 			BGFX_PROFILER_SCOPE("pollReadbacks", kColorResource);
 
-			m_deviceCtx->Flush();
+			if (m_readbackFlushOwed)
+			{
+				m_readbackFlushOwed = false;
+				m_deviceCtx->Flush();
+			}
 
 			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
 			{
@@ -4164,6 +4171,8 @@ namespace bgfx { namespace d3d11
 		/// setReadbackPolled(): the ticket of the polled read readTexture()
 		/// pushes now, or 0
 		uint32_t m_readbackPolled = 0;
+		/// A read was queued since pollReadbacks() last flushed the context.
+		bool m_readbackFlushOwed = false;
 		stl::vector<ID3D11Texture2D*> m_readbackStaging;
 
 		/// Direct3D 11.4, for shared textures' fences; NULL without it.

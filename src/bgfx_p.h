@@ -5827,7 +5827,7 @@ namespace bgfx
 
 		BGFX_API_FUNC(uint32_t pollReadbacks() );
 
-		BGFX_API_FUNC(bool readbackLanded(uint32_t _ticket, bool* _written) );
+		BGFX_API_FUNC(bool readbackLanded(uint32_t _ticket, bool* _written, bool _poll) );
 
 		/// Forgets the tickets of reads landed long ago that nobody asked
 		/// about (readbackLanded); called at each frame.
