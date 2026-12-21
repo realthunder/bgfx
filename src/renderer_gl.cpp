@@ -4536,9 +4536,8 @@ namespace bgfx { namespace gl
 			if (m_programBinarySupport)
 			{
 				uint32_t length = g_callback->cacheReadSize(_id);
-				cached = length > 0;
 
-				if (cached)
+				if (length > 0)
 				{
 					void* data = bx::alloc(g_allocator, length);
 					if (g_callback->cacheRead(_id, data, length) )
@@ -4549,7 +4548,25 @@ namespace bgfx { namespace gl
 						GLenum format;
 						bx::read(&reader, format, &err);
 
-						GL_CHECK(glProgramBinary(programId, format, reader.getDataPtr(), (GLsizei)reader.remaining() ) );
+						// A binary the driver does not take -- another
+						// format, a driver update, damaged data -- leaves the
+						// program unlinked; only a linked one is a hit, and
+						// any other is compiled from source as if it had not
+						// been cached. The error the refusal raises is the
+						// cache's, cleared after the call, not the next
+						// call's; one an earlier call left is said first, so
+						// it is not dropped with it.
+						for (GLenum error = glGetError(); GL_NO_ERROR != error; error = glGetError() )
+						{
+							BX_TRACE("GL error 0x%x pending before a cached program binary: %s", error, glEnumName(error) );
+						}
+						glProgramBinary(programId, format, reader.getDataPtr(), (GLsizei)reader.remaining() );
+						while (GL_NO_ERROR != glGetError() ) {}
+
+						GLint linked = 0;
+						GL_CHECK(glGetProgramiv(programId, GL_LINK_STATUS, &linked) );
+						cached = 0 != linked;
+						BX_TRACE("Program binary from cache %s.", cached ? "taken" : "refused, compiling");
 					}
 
 					bx::free(g_allocator, data);
