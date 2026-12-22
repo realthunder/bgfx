@@ -9,6 +9,7 @@
 #	include "renderer_d3d11.h"
 #	include "video_d3d11.h"
 #	include <bx/pixelformat.h>
+#	include <stdio.h>
 
 // The polled readback asks a staging copy with D3D11_MAP_FLAG_DO_NOT_WAIT, which answers
 // DXGI_ERROR_WAS_STILL_DRAWING while the GPU has not finished it. The DirectX headers'
@@ -2042,6 +2043,10 @@ namespace bgfx { namespace d3d11
 					pending.m_height  = srcHeight;
 					pending.m_format  = texture.m_textureFormat;
 					pending.m_polled  = m_readbackPolled;
+					pending.m_queued  = bx::getHPCounter();
+					pending.m_flushed = 0;
+					pending.m_asked   = 0;
+					pending.m_asks    = 0;
 					m_pendingReadbacks.push_back(pending);
 					m_readbackFlushOwed = true;
 					return;
@@ -2192,7 +2197,16 @@ namespace bgfx { namespace d3d11
 			if (m_readbackFlushOwed)
 			{
 				m_readbackFlushOwed = false;
+				const int64_t before = bx::getHPCounter();
 				m_deviceCtx->Flush();
+
+				for (PendingReadback& pending : m_pendingReadbacks)
+				{
+					if (0 == pending.m_flushed)
+					{
+						pending.m_flushed = before;
+					}
+				}
 			}
 
 			for (uint32_t ii = 0; ii < uint32_t(m_pendingReadbacks.size() ); )
@@ -2202,6 +2216,8 @@ namespace bgfx { namespace d3d11
 				const HRESULT hr = m_deviceCtx->Map(pending.m_staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
 				if (DXGI_ERROR_WAS_STILL_DRAWING == hr)
 				{
+					pending.m_asked = bx::getHPCounter();
+					++pending.m_asks;
 					++ii;
 					continue;
 				}
@@ -2216,6 +2232,7 @@ namespace bgfx { namespace d3d11
 					noteReadbackFailed(pending.m_polled);
 				}
 
+				reportReadback(pending);
 				giveReadbackStaging(pending.m_staging);
 				m_pendingReadbacks.erase(m_pendingReadbacks.begin() + ii);
 			}
@@ -4165,7 +4182,44 @@ namespace bgfx { namespace d3d11
 			uint32_t         m_height;
 			uint8_t          m_format;
 			uint32_t         m_polled; ///< the read's ticket when polled, else 0
+			int64_t          m_queued; ///< when its copy was made
+			int64_t          m_flushed; ///< when a poll first flushed after, else 0
+			int64_t          m_asked;  ///< when a poll last found it not done, else 0
+			uint32_t         m_asks;   ///< how many polls did
 		};
+
+		/// FC_BGFX_READBACK_TIMES=1: says on stderr, for each read a poll
+		/// lands, how long its copy waited for the flush, how long after that
+		/// it was found done, and until when it was found not to be: the GPU
+		/// was done between the two. Far apart, nobody asked meanwhile, and
+		/// the GPU need not have been late. FC_BGFX_READBACK_LATENCY_MS is in
+		/// none of them.
+		static void reportReadback(const PendingReadback& _pending)
+		{
+			static const bool report = []
+			{
+				const char* env = ::getenv("FC_BGFX_READBACK_TIMES");
+				return NULL != env && 0 != ::atoi(env);
+			}();
+
+			if (report)
+			{
+				const double toMs = 1000.0/double(bx::getHPFrequency() );
+				const int64_t now = bx::getHPCounter();
+				const int64_t flushed = 0 != _pending.m_flushed ? _pending.m_flushed : _pending.m_queued;
+				::fprintf(stderr, "bgfx readback: ticket %u, %ux%u, %.1f ms to its flush, %.1f ms from there"
+					", not done until %.1f ms, asked %u times\n"
+					, _pending.m_polled
+					, _pending.m_width
+					, _pending.m_height
+					, double(flushed - _pending.m_queued)*toMs
+					, double(now - flushed)*toMs
+					, 0 != _pending.m_asked ? double(_pending.m_asked - flushed)*toMs : 0.0
+					, _pending.m_asks + 1
+					);
+				::fflush(stderr);
+			}
+		}
 
 		stl::vector<PendingReadback>  m_pendingReadbacks;
 		/// setReadbackPolled(): the ticket of the polled read readTexture()
