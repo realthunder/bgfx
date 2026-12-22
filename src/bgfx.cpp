@@ -6093,11 +6093,9 @@ namespace bgfx
 			return false;
 		}
 
-		if (0 != info.m_due
-		&&  bx::getHPCounter() < info.m_due)
-		{
-			return false;
-		}
+		const bool held = 0 != info.m_due
+			&&  bx::getHPCounter() < info.m_due
+			;
 
 		if (m_singleThreaded
 		&&  m_renderCtx->pollsReadbacks() )
@@ -6109,12 +6107,25 @@ namespace bgfx
 					return false;
 				}
 
+				// Asked under the latency hold too: the first poll sends the
+				// copy to the GPU (Direct3D 11's one flush per read), and
+				// where no frame follows nothing else does. Held first, the
+				// read's own time began when the hold was over, on top of it.
 				m_renderCtx->pollReadbacks();
 				if (m_renderCtx->readbackPending(_ticket) )
 				{
 					return false;
 				}
 			}
+
+			if (held)
+			{
+				return false;
+			}
+		}
+		else if (held)
+		{
+			return false;
 		}
 		else if (int32_t(m_frameReturned - info.m_readyFrame) < 0)
 		{
